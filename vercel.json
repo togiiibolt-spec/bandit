@@ -1,0 +1,18 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "rewrites": [
+    { "source": "/movie/:id", "destination": "/index.html" },
+    { "source": "/tv/:id", "destination": "/index.html" },
+    { "source": "/tv/:id/:s", "destination": "/index.html" },
+    { "source": "/tv/:id/:s/:e", "destination": "/index.html" },
+    { "source": "/watch/:id", "destination": "/api/watch?id=:id" },
+    { "source": "/api/stream/:id", "destination": "/api/stream?id=:id" },
+    { "source": "/(.*)", "destination": "/api" }
+  ],
+  "functions": {
+    "api/index.js": {
+      "memory": 1024,
+      "maxDuration": 60
+    }
+  }
+}

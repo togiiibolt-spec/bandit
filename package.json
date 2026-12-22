@@ -1,0 +1,22 @@
+{
+  "name": "moviebox-stream-proxy",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "main": "firebase-entry.js",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "dev": "npx wrangler dev",
+    "deploy": "npx wrangler deploy",
+    "dev:vercel": "vercel dev",
+    "deploy:vercel": "vercel --prod"
+  },
+  "devDependencies": {
+    "wrangler": "^3.0.0"
+  },
+  "dependencies": {
+    "firebase-functions": "^7.4.1"
+  }
+}

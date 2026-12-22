@@ -1,0 +1,10 @@
+node_modules/
+.wrangler/
+stream-proxy/
+.vercel/
+.vercel.old/
+.firebase/
+firebase-debug.log
+*.log
+tmp_detail.json
+.env
