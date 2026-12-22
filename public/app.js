@@ -98,7 +98,8 @@ function goWatch(slug, se, ep, mb) {
 /* ────────────────────────── API client ────────────────────────── */
 
 async function api(path) {
-  const res = await fetch(path);
+  const API_BASE = String(window.__BANDIT_API_BASE__ || "").replace(/\/+$/, "");
+  const res = await fetch(`${API_BASE}${path}`);
   const text = await res.text();
   let data;
   try {
@@ -225,7 +226,8 @@ let tvNavUsed = false;
 function imgTag(url, alt, cls = "", eager = false) {
   if (!url) return "";
   const direct = esc(url);
-  const proxied = esc(`/api/img?u=${encodeURIComponent(url)}`);
+  const apiBase = String(window.__BANDIT_API_BASE__ || "").replace(/\/+$/, "");
+  const proxied = esc(`${apiBase}/api/img?u=${encodeURIComponent(url)}`);
   const loading = eager ? `loading="eager" fetchpriority="high"` : `loading="lazy"`;
   return `<img class="${cls}" ${loading} src="${direct}" alt="${esc(alt || "")}"
     onerror="this.onerror=null;this.src='${proxied}'" />`;
@@ -1023,12 +1025,15 @@ const P = {
 };
 
 const watchSrc = (id, slug, se, ep, resolution) => {
+  const apiBase = String(window.__BANDIT_API_BASE__ || "").replace(/\/+$/, "");
   const q = new URLSearchParams({ detail_path: slug, se: String(se), ep: String(ep) });
   if (resolution && resolution !== "auto") q.set("resolution", String(resolution));
-  return `/watch/${encodeURIComponent(id)}?${q.toString()}`;
+  return `${apiBase}/watch/${encodeURIComponent(id)}?${q.toString()}`;
 };
-const streamApi = (id, slug, se, ep) =>
-  `/api/stream/${encodeURIComponent(id)}?detail_path=${encodeURIComponent(slug)}&se=${se}&ep=${ep}`;
+const streamApi = (id, slug, se, ep) => {
+  const apiBase = String(window.__BANDIT_API_BASE__ || "").replace(/\/+$/, "");
+  return `${apiBase}/api/stream/${encodeURIComponent(id)}?detail_path=${encodeURIComponent(slug)}&se=${se}&ep=${ep}`;
+};
 
 function pToast(msg) {
   P.ptoast.textContent = msg;
@@ -1658,7 +1663,8 @@ async function applySubtitle(code) {
     if (sub.local) {
       vtt = sub.vtt;
     } else {
-      const res = await fetch(`/api/subtitle?u=${encodeURIComponent(sub.url)}`);
+      const apiBase = String(window.__BANDIT_API_BASE__ || "").replace(/\/+$/, "");
+      const res = await fetch(`${apiBase}/api/subtitle?u=${encodeURIComponent(sub.url)}`);
       if (!res.ok) throw new Error(`subtitle ${res.status}`);
       vtt = await res.text();
     }
