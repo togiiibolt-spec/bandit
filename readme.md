@@ -9,6 +9,17 @@
 [![Status](https://img.shields.io/badge/Status-Live-4c1?style=for-the-badge)](https://moviebox.ph)
 [![License](https://img.shields.io/badge/License-MIT-blue.svg?style=for-the-badge)](https://opensource.org/licenses/MIT)
 
+## GitHub Pages
+
+- **Repo:** https://github.com/togiiibolt-spec/bandit
+- **Pages UI:** https://togiiibolt-spec.github.io/bandit/
+- **Local Node:** `npm start` (http://localhost:4173)
+- **Cloudflare:** `npx wrangler deploy`
+
+GitHub Pages serves the static `public/` UI only. Point `window.__BANDIT_API_BASE__` in `public/config.js` at a deployed API origin (Cloudflare Worker, Render, or any Node host) and update the `gh-pages` branch's `config.js`. Leave it blank when the API is on the same origin.
+
+---
+
 > **A zero-RAM REST API for MovieBox.** 🚀 Runs on Cloudflare Workers edge network — globally distributed, zero-buffer video streaming, and all metadata endpoints.
 
 ---
