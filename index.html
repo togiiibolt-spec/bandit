@@ -1,0 +1,202 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta name="theme-color" content="#0d0b0a" />
+    <title>Bandit – Movies and series</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Bebas+Neue&family=Barlow:wght@400;500;600;700;800&display=swap" />
+    <link rel="stylesheet" href="./styles.css" />
+  </head>
+  <body>
+    <header class="topbar" id="topbar">
+      <a class="brand" href="#/" aria-label="Bandit home">
+        <svg viewBox="0 0 34 22" width="34" height="22" aria-hidden="true">
+          <path d="M1 4c5-3 10-3 16-1 6-2 11-2 16 1-1 9-6 15-16 15S2 13 1 4z" fill="#f2b632" />
+          <ellipse cx="10" cy="9" rx="4" ry="2.6" fill="#0d0b0a" />
+          <ellipse cx="24" cy="9" rx="4" ry="2.6" fill="#0d0b0a" />
+        </svg>
+        <span>BANDIT</span>
+      </a>
+      <nav class="nav" id="nav" aria-label="Primary">
+        <a href="#/" data-nav="home" class="tab on">Home</a>
+        <a href="#/browse/movie" data-nav="movies" class="tab">Movies</a>
+        <a href="#/browse/tv" data-nav="series" class="tab">Series</a>
+        <a href="#/browse/anime" data-nav="anime" class="tab">Anime</a>
+        <a href="#/mylist" data-nav="mylist" class="tab">My List</a>
+      </nav>
+      <div class="top-actions">
+        <div class="device-switch" id="deviceSwitch" role="group" aria-label="Device mode">
+          <button type="button" class="dev-btn on" data-mode="pc" aria-pressed="true" title="PC layout">PC</button>
+          <button type="button" class="dev-btn" data-mode="tv" aria-pressed="false" title="TV layout">TV</button>
+        </div>
+        <form class="search" id="searchForm" autocomplete="off" role="search">
+          <span class="s-ico" aria-hidden="true">⌕</span>
+          <input id="searchInput" type="search" placeholder="Search titles" aria-label="Search titles" />
+        </form>
+        <button class="ib sm" id="topSearchBtn" aria-label="Search"><svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="M20 20l-4-4"/></svg></button>
+      </div>
+    </header>
+
+    <aside id="side" aria-label="TV menu">
+      <a href="#/search" id="sideSearch" data-side="search"><b>⌕</b><span>Search</span></a>
+      <a href="#/" data-nav="home"><b>⌂</b><span>Home</span></a>
+      <a href="#/" id="sideSurprise" role="button"><b>⤮</b><span>Surprise me</span></a>
+      <a href="#/browse/tv" data-nav="series"><b>▭</b><span>Shows</span></a>
+      <a href="#/browse/movie" data-nav="movies"><b>▦</b><span>Movies</span></a>
+      <a href="#/mylist" data-nav="mylist"><b>＋</b><span>My List</span></a>
+      <button type="button" id="sidePcBtn" data-mode="pc" title="Switch to PC layout"><b>▣</b><span>PC mode</span></button>
+    </aside>
+
+    <div id="tvSearch" role="dialog" aria-modal="true" aria-label="Search" aria-hidden="true">
+      <div class="tvs-head">
+        <div class="tvs-query">
+          <span class="s-ico" aria-hidden="true">⌕</span>
+          <input id="tvSearchInput" type="search" tabindex="0" placeholder="Search movies, series, anime" aria-label="Search titles" autocomplete="off" spellcheck="false" />
+        </div>
+        <button class="ib tvs-close" id="tvSearchClose" aria-label="Close search">
+          <svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg>
+        </button>
+      </div>
+      <div class="tvs-kb" id="tvKb" aria-label="On-screen keyboard"></div>
+      <div class="tvs-results" id="tvResults"></div>
+    </div>
+
+    <main id="view" class="view"></main>
+
+    <footer class="foot" id="foot">
+      <span class="foot-brand">BANDIT</span>
+      <span>TMDB catalog · Movies &amp; series</span>
+    </footer>
+
+    <div id="rem" aria-label="On-screen remote">
+      <span class="rem-gap" aria-hidden="true"></span>
+      <button type="button" data-rem="U" aria-label="Up">▲</button>
+      <span class="rem-gap" aria-hidden="true"></span>
+      <button type="button" data-rem="L" aria-label="Left">◀</button>
+      <button type="button" data-rem="OK">OK</button>
+      <button type="button" data-rem="R" aria-label="Right">▶</button>
+      <button type="button" data-rem="BK">Back</button>
+      <button type="button" data-rem="D" aria-label="Down">▼</button>
+      <span class="rem-gap" aria-hidden="true"></span>
+    </div>
+
+    <!-- ───────────── player ───────────── -->
+    <div id="player">
+      <bandit-player id="stage"></bandit-player>
+
+      <div id="empty">
+        <div class="empty-in">
+          <div class="spinner" id="spinner"></div>
+          <p id="emptyMsg" class="empty-msg">Loading…</p>
+          <div id="emptyExtra" class="empty-extra"></div>
+        </div>
+      </div>
+
+      <div class="ui" id="ui">
+        <div class="pause-info" id="pauseInfo">
+          <div class="pause-eyebrow">You're watching</div>
+          <h2 id="pauseTitle"></h2>
+          <div class="pause-meta" id="pauseMeta"></div>
+          <p class="pause-desc" id="pauseDesc"></p>
+        </div>
+
+        <div class="top">
+          <button class="ib" id="back" title="Back"><svg viewBox="0 0 24 24"><path d="M20 12H4M10 6l-6 6 6 6"/></svg></button>
+          <div class="p-gap"></div>
+          <button class="ib" id="matchBtn" title="Wrong title? Change match" hidden><svg viewBox="0 0 24 24"><path d="M4 7h16M4 12h10M4 17h7"/></svg></button>
+          <button class="ib" id="reportBtn" title="Report an issue"><svg viewBox="0 0 24 24"><path d="M5 21V4M5 4h11l-1.5 4L16 12H5"/></svg></button>
+        </div>
+
+        <div class="p-toast" id="toast"></div>
+
+        <div class="pop" id="next">
+          <h3>Next Episode</h3>
+          <div class="next-in" id="nextIn" tabindex="0" role="button">
+            <div class="th"><svg width="26" height="26" viewBox="0 0 24 24"><path fill="#fff" d="M7 4l13 8-13 8z"/></svg></div>
+            <div id="nextTxt"></div>
+          </div>
+        </div>
+
+        <div class="pop" id="eps">
+          <div class="eps-head">
+            <h3 id="epsTitle">Episodes</h3>
+            <div class="eps-seasons" id="epsSeasons"></div>
+            <button class="ib eps-close" id="epsClose" title="Close episodes" aria-label="Close episodes"><svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
+          </div>
+          <div class="eps-strip" id="epsList"></div>
+        </div>
+
+        <div class="pop" id="tracks">
+          <div class="tr-col">
+            <h3>Quality</h3>
+            <div id="qualityList"></div>
+          </div>
+          <div class="tr-col">
+            <h3>Audio</h3>
+            <div id="audioList"></div>
+          </div>
+          <div class="tr-col">
+            <h3>Subtitles</h3>
+            <div id="subList"></div>
+            <div class="opt load-sub" id="loadSub" tabindex="0" role="button"><span>Load .vtt / .srt</span><small>from device</small></div>
+            <input id="subFile" type="file" accept=".vtt,.srt,text/vtt" hidden />
+          </div>
+        </div>
+
+        <div class="pop" id="speed">
+          <div class="v" id="speedV">1x</div>
+          <input id="speedR" type="range" min="0.5" max="2" step="0.25" value="1" />
+        </div>
+
+        <div class="bot">
+          <div class="seek">
+            <div class="bar" id="bar" tabindex="0" role="slider" aria-label="Seek"><div class="fill" id="fill"></div></div>
+            <div class="time" id="time">0:00</div>
+          </div>
+          <div class="row">
+            <button class="ib" id="play" title="Play / Pause"></button>
+            <button class="ib" id="rw" title="Back 10s">
+              <svg viewBox="0 0 24 24"><path d="M4 12a8 8 0 1 0 3-6.2M4 4v5h5"/><text x="12" y="16" fill="#fff" stroke="none" font-size="8" text-anchor="middle" font-weight="700">10</text></svg>
+            </button>
+            <button class="ib" id="fw" title="Forward 10s">
+              <svg viewBox="0 0 24 24"><path d="M20 12a8 8 0 1 1-3-6.2M20 4v5h-5"/><text x="12" y="16" fill="#fff" stroke="none" font-size="8" text-anchor="middle" font-weight="700">10</text></svg>
+            </button>
+            <div class="vol">
+              <button class="ib" id="mute" title="Mute"></button>
+              <input id="volR" type="range" min="0" max="1" step="0.05" value="1" />
+            </div>
+            <div class="p-title" id="titleWrap">
+              <div class="p-name" id="title"></div>
+              <div class="p-sub" id="sub"></div>
+            </div>
+            <button class="ib" id="nextBtn" title="Next episode (hold for episodes)" hidden>
+              <svg viewBox="0 0 24 24"><path d="M6 4l12 8-12 8zM20 4v16"/></svg>
+            </button>
+            <button class="ib" id="epsBtn" title="Episodes" hidden>
+              <svg viewBox="0 0 24 24"><rect x="3" y="9" width="14" height="10" rx="1"/><path d="M7 6h14v10M10 3h11"/></svg>
+            </button>
+            <button class="ib" id="trkBtn" title="Quality, audio &amp; subtitles">
+              <svg viewBox="0 0 24 24"><path d="M3 4h18v13H10l-4 3v-3H3zM7 9h10M7 13h6"/></svg>
+            </button>
+            <button class="ib" id="spdBtn" title="Speed">
+              <svg viewBox="0 0 24 24"><path d="M3.5 18a9 9 0 1 1 17 0"/><path d="M12 14l4-5"/><circle cx="12" cy="15" r="1.6" class="f"/></svg>
+            </button>
+            <button class="ib" id="fsBtn" title="Fullscreen">
+              <svg viewBox="0 0 24 24"><path d="M4 9V4h5M15 4h5v5M20 15v5h-5M9 20H4v-5"/></svg>
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <div class="ctx-sheet" id="ctxSheet" role="dialog" aria-label="Title details">
+        <div class="ctx-card" id="ctxCard"></div>
+      </div>
+    </div>
+
+    <script src="./config.js"></script>
+    <script type="module" src="./app.js"></script>
+  </body>
+</html>
