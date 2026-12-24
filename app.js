@@ -1025,10 +1025,17 @@ const P = {
 };
 
 const watchSrc = (id, slug, se, ep, resolution) => {
-  const apiBase = String(window.__BANDIT_API_BASE__ || "").replace(/\/+$/, "");
-  const q = new URLSearchParams({ detail_path: slug, se: String(se), ep: String(ep) });
+  const streamBase = String(
+    window.__BANDIT_STREAM_BASE__ || "https://bandit-edge.vercel.app"
+  ).replace(/\/+$/, "");
+  const q = new URLSearchParams({
+    subject_id: String(id),
+    detail_path: slug,
+    se: String(se),
+    ep: String(ep),
+  });
   if (resolution && resolution !== "auto") q.set("resolution", String(resolution));
-  return `${apiBase}/watch/${encodeURIComponent(id)}?${q.toString()}`;
+  return `${streamBase}/api/watch?${q.toString()}`;
 };
 const streamApi = (id, slug, se, ep) => {
   const apiBase = String(window.__BANDIT_API_BASE__ || "").replace(/\/+$/, "");
