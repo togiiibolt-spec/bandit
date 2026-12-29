@@ -832,6 +832,7 @@ addEventListener("hashchange", () => {
 let P = null,
   currentPlayer = null,
   playNo = 0;
+const audioPrefs = new Map(); // title key -> selected MovieBox audio version
 const vkey = (x, s, e) => (x.type === "tv" ? `${x.key}:${s}:${e}` : x.key);
 
 const P_ICON = {
@@ -977,15 +978,37 @@ async function play(type, id, s, e) {
       failPlay(x, s, e, label, resolved);
       return;
     }
-    const q = new URLSearchParams({
-      detail_path: resolved.detail_path || resolved.subject_id,
-      se: String(se),
-      ep: String(ep),
-    });
-    const sr = await fetch(`${API_BASE}/api/stream/${encodeURIComponent(resolved.subject_id)}?${q.toString()}`);
-    const data = await sr.json().catch(() => ({}));
-    if (no !== playNo) return;
-    if (!sr.ok || !(data.sources || []).length) {
+    const originalId = String(resolved.subject_id || "");
+    const pref = audioPrefs.get(x.key);
+    const tryStream = async (sid) => {
+      const q = new URLSearchParams({
+        detail_path: sid || originalId,
+        se: String(se),
+        ep: String(ep),
+      });
+      const sr = await fetch(`${API_BASE}/api/stream/${encodeURIComponent(sid || originalId)}?${q.toString()}`);
+      const data = await sr.json().catch(() => ({}));
+      return { ok: sr.ok, data };
+    };
+    let streamId = originalId;
+    let data;
+    let srOk = false;
+    if (pref && pref.subject_id && String(pref.subject_id) !== originalId) {
+      const attempt = await tryStream(pref.subject_id);
+      if (no !== playNo) return;
+      if (attempt.ok && (attempt.data.sources || []).length) {
+        streamId = String(pref.subject_id);
+        data = attempt.data;
+        srOk = true;
+      }
+    }
+    if (!srOk) {
+      const attempt = await tryStream(originalId);
+      if (no !== playNo) return;
+      data = attempt.data;
+      srOk = attempt.ok;
+    }
+    if (!srOk || !(data.sources || []).length) {
       failPlay(x, s, e, label, { reason: data.error || "no_stream" });
       return;
     }
@@ -994,7 +1017,12 @@ async function play(type, id, s, e) {
       failPlay(x, s, e, label, { reason: "no_stream" });
       return;
     }
-    playerOpen(x, s, e, label, start, null, { resolved, data, sources });
+    const resolvedNow = {
+      ...resolved,
+      subject_id: streamId,
+      detail_path: streamId,
+    };
+    playerOpen(x, s, e, label, start, null, { resolved: resolvedNow, data, sources });
   } catch (err) {
     if (P && P.x) failPlay(P.x, P.s, P.e, P.label, { reason: err.message || String(err) });
     else toast("Could not start playback");
@@ -1117,7 +1145,28 @@ function wake() {
   }, 3000);
 }
 
-function playerOpen(x, s, e, label, start, manualSrc, ctx) {
+function audioTracksFromContext(ctx) {
+  const data = ctx?.data || {};
+  if (Array.isArray(data.audio_tracks) && data.audio_tracks.length) return data.audio_tracks;
+  const cur = String(ctx?.resolved?.subject_id || "");
+  const out = [];
+  const seen = new Set();
+  for (const d of ctx?.resolved?.dubs || []) {
+    if (!d || !d.subjectId) continue;
+    const name = String(d.lanName || d.lanCode || "Audio").trim();
+    if (!d.original && /\bsub(?:s|titles?|bed)?\b/i.test(name) && !/\bdub\b/i.test(name)) continue;
+    const id = String(d.subjectId);
+    if (seen.has(id)) continue;
+    seen.add(id);
+    out.push({ subject_id: id, language: name, code: d.lanCode || null, original: !!d.original });
+  }
+  if (cur && !out.some((t) => t.subject_id === cur)) {
+    out.unshift({ subject_id: cur, language: "Original Audio", code: null, original: true });
+  }
+  return out;
+}
+
+function playerOpen(x, s, e, label, start, manualSrc, ctx, opts) {
   if (P && P.v) keep();
   teardownEngines();
   const el = $("#player");
@@ -1156,6 +1205,10 @@ function playerOpen(x, s, e, label, start, manualSrc, ctx) {
     episodeTab: "eps",
     started: false,
     loadToken: 0,
+    audioId: String(ctx?.resolved?.subject_id || ""),
+    audioTracks: audioTracksFromContext(ctx),
+    audioSwitching: null,
+    resumePaused: !!(opts && opts.paused),
   };
   currentPlayer = P;
 
@@ -1168,13 +1221,38 @@ function playerOpen(x, s, e, label, start, manualSrc, ctx) {
   pEl("pPlay").innerHTML = P_ICON.play;
   pEl("pMute").innerHTML = P_ICON.vol;
 
+  if (opts) {
+    if (opts.volume != null) v.volume = Math.max(0, Math.min(1, +opts.volume || 0));
+    if (opts.muted != null) v.muted = !!opts.muted;
+    if (opts.speed) {
+      const sp = Math.max(0.5, Math.min(2, +opts.speed || 1));
+      pEl("pSpeedR").value = String(sp);
+      pEl("pSpeedV").textContent = sp.toFixed(2).replace(/0$/, "") + "x";
+    }
+    pEl("pVolR").value = v.muted ? 0 : v.volume;
+    pEl("pMute").innerHTML = v.muted || v.volume === 0 ? P_ICON.mute : P_ICON.vol;
+  }
+
   const data = ctx?.data || {};
   const srcs = (ctx?.sources || []).filter((src) => src && src.url);
   P.hlsSources = srcs.filter((src) => src.kind === "hls");
   P.dashSources = srcs.filter((src) => src.kind === "dash");
   P.mp4Sources = srcs.filter((src) => src.kind !== "hls" && src.kind !== "dash");
+  if (opts?.quality && opts.quality !== "auto") {
+    const want = parseInt(opts.quality, 10) || 0;
+    const heights = [...new Set(srcs.map((src) => parseInt(src.resolution, 10)).filter(Boolean))];
+    if (want) {
+      if (heights.includes(want)) P.quality = String(want);
+      else {
+        const lower = heights.filter((h) => h <= want).sort((a, b) => b - a)[0];
+        P.quality = lower ? String(lower) : "auto";
+      }
+    }
+  }
 
   /* ---------- subtitles (external tracks) ---------- */
+  const wantSub = opts?.subtitle || null;
+  let restoreTr = null;
   for (const subRow of data.subtitles || []) {
     if (!subRow || !subRow.url) continue;
     const tr = document.createElement("track");
@@ -1184,6 +1262,29 @@ function playerOpen(x, s, e, label, start, manualSrc, ctx) {
     tr.dataset.code = subRow.code || subRow.language || "sub";
     tr.src = `${API_BASE}/api/subtitle?u=${encodeURIComponent(subRow.url)}`;
     v.appendChild(tr);
+    if (
+      wantSub &&
+      !restoreTr &&
+      ((wantSub.label && tr.label === wantSub.label) || (wantSub.code && tr.srclang === wantSub.code))
+    ) {
+      restoreTr = tr;
+    }
+  }
+  if (restoreTr) {
+    const wantLabel = restoreTr.label,
+      wantCode = restoreTr.srclang;
+    try {
+      restoreTr.default = true;
+    } catch (e) {}
+    const applySub = () => {
+      if (!P || P.v !== v) return;
+      const tt = [...(v.textTracks || [])].filter((t) => t.kind === "subtitles" || t.kind === "captions");
+      const hit =
+        tt.find((t) => t.label === wantLabel) || (wantCode && tt.find((t) => t.language === wantCode));
+      if (hit) tt.forEach((t) => (t.mode = t === hit ? "showing" : "disabled"));
+    };
+    applySub();
+    setTimeout(applySub, 250);
   }
 
   /* ---------- wire controls ---------- */
@@ -1509,7 +1610,7 @@ function initSrc(P) {
     v.src = src.url;
   }
   v.playbackRate = +pEl("pSpeedR").value || 1;
-  v.play().catch(() => {});
+  if (!P.resumePaused) v.play().catch(() => {});
 }
 
 function initHls(P, url) {
@@ -1547,7 +1648,7 @@ function initHls(P, url) {
       renderQualityMenu();
       if (P.quality !== "auto") applyQuality(P.quality, true);
       v.playbackRate = +pEl("pSpeedR").value || 1;
-      v.play().catch(() => {});
+      if (!P.resumePaused) v.play().catch(() => {});
     });
     hls.on(Hls.Events.LEVEL_SWITCHED, () => updateQualityBadge());
     hls.on(Hls.Events.ERROR, (_, d) => {
@@ -1575,7 +1676,7 @@ function initHls(P, url) {
   // Native HLS (Safari / iOS)
   v.src = url;
   v.playbackRate = +pEl("pSpeedR").value || 1;
-  v.play().catch(() => {});
+  if (!P.resumePaused) v.play().catch(() => {});
 }
 
 async function initDash(P, url) {
@@ -1649,7 +1750,7 @@ async function initDash(P, url) {
       } catch (e) {}
     }
     v.playbackRate = +pEl("pSpeedR").value || 1;
-    v.play().catch(() => {});
+    if (!P.resumePaused) v.play().catch(() => {});
   });
   player.on(window.dashjs.MediaPlayer.events.ERROR, (ev) => {
     if (!P || P.dash !== player) return;
@@ -1793,7 +1894,10 @@ function applyQuality(val, silent) {
           .filter((l) => l.height && l.height <= want)
           .sort((a, b) => b.height - a.height || b.bitrate - a.bitrate)[0];
         const pick = exact || lower || (P.levels || []).slice().sort((a, b) => a.height - b.height)[0];
-        if (pick) P.hls.currentLevel = pick.index;
+        if (pick) {
+          if (pick.height && pick.height !== want) P.quality = String(pick.height);
+          P.hls.currentLevel = pick.index;
+        }
       }
     }
   } else if (P.engine === "dash") {
@@ -1809,6 +1913,7 @@ function applyQuality(val, silent) {
           .sort((a, b) => b.height - a.height || b.bitrate - a.bitrate)[0];
         const pick = exact || lower || (P.levels || []).slice().sort((a, b) => a.height - b.height)[0];
         if (pick) {
+          if (pick.height && pick.height !== want) P.quality = String(pick.height);
           try {
             P.dash.setQualityFor("video", pick.index);
           } catch (e) {}
@@ -2049,6 +2154,65 @@ function renderEps() {
 }
 
 /* ========== audio / subtitles ========== */
+async function switchAudio(track) {
+  if (!P || !P.v || !P.ctx || P.manualSrc) return;
+  const P0 = P;
+  const v0 = P0.v;
+  const newId = String(track.subject_id || "");
+  const curId = String(P0.audioId || P0.ctx?.resolved?.subject_id || "");
+  if (!newId || newId === curId || P0.audioSwitching) return;
+  const at = v0.currentTime || 0;
+  const wasPaused = v0.paused;
+  const showing = [...(v0.textTracks || [])].find(
+    (t) => t.mode === "showing" && (t.kind === "subtitles" || t.kind === "captions")
+  );
+  const opts = {
+    quality: P0.quality,
+    speed: +pEl("pSpeedR")?.value || v0.playbackRate || 1,
+    volume: v0.volume,
+    muted: v0.muted,
+    paused: wasPaused,
+    subtitle: showing ? { label: showing.label || "", code: showing.language || "" } : null,
+  };
+  P0.audioSwitching = newId;
+  buildTracks();
+  closePops();
+  pvToast("Switching audio…");
+  try {
+    const x = P0.x,
+      s = P0.s,
+      e = P0.e,
+      label = P0.label;
+    const se = x.type === "tv" ? s : 0,
+      ep = x.type === "tv" ? e : 0;
+    const q = new URLSearchParams({ detail_path: newId, se: String(se), ep: String(ep) });
+    const sr = await fetch(`${API_BASE}/api/stream/${encodeURIComponent(newId)}?${q.toString()}`);
+    const data = await sr.json().catch(() => ({}));
+    if (!P || P !== P0) return;
+    const sources = (data.sources || []).filter((src) => src && src.url);
+    if (!sr.ok || !sources.length) {
+      P0.audioSwitching = null;
+      pvToast("That audio version isn't available for this episode.");
+      buildTracks();
+      return;
+    }
+    audioPrefs.set(x.key, { subject_id: newId, language: track.language || "" });
+    const resolved = {
+      ...(P0.ctx?.resolved || {}),
+      subject_id: newId,
+      detail_path: newId,
+    };
+    playerOpen(x, s, e, label, at, null, { resolved, data, sources }, opts);
+    pvToast(`Audio: ${track.language || "selected"}`);
+  } catch (err) {
+    if (P === P0) {
+      P0.audioSwitching = null;
+      pvToast("Couldn't switch audio. Try again.");
+      buildTracks();
+    }
+  }
+}
+
 function buildTracks() {
   if (!P) return;
   const v = P.v;
@@ -2069,16 +2233,47 @@ function buildTracks() {
     };
     list.appendChild(d);
   };
-  const at = v.audioTracks;
-  if (at && at.length) {
-    for (let i = 0; i < at.length; i++) {
-      mkOpt(A, at[i].label || at[i].language || "Track " + (i + 1), at[i].enabled, () => {
-        for (let j = 0; j < at.length; j++) at[j].enabled = j === i;
+  const tracks = (P.audioTracks || []).slice();
+  if (!tracks.length && P.audioId) {
+    tracks.push({ subject_id: P.audioId, language: "Original Audio", original: true });
+  }
+  if (!tracks.length && P.manualSrc) {
+    tracks.push({ subject_id: "", language: "Default audio", original: true });
+  }
+  const curId = String(P.audioId || "");
+  const busyId = P.audioSwitching ? String(P.audioSwitching) : "";
+  for (const tr of tracks) {
+    const id = String(tr.subject_id || "");
+    const active = id === curId;
+    const txt = (tr.language || tr.code || "Audio").trim() + (busyId && busyId === id ? " …" : "");
+    mkOpt(A, txt, active, () => {
+      if (busyId || active) return;
+      switchAudio(tr);
+    });
+  }
+  // In-manifest alternate audio renditions (HLS/DASH) when present.
+  const hlsTr = P.engine === "hls" && P.hls && Array.isArray(P.hls.audioTracks) ? P.hls.audioTracks : [];
+  const natTr = v.audioTracks;
+  if (hlsTr.length > 1) {
+    const sep = document.createElement("div");
+    sep.className = "opt-sep";
+    sep.textContent = "Stream audio";
+    A.appendChild(sep);
+    hlsTr.forEach((t, i) => {
+      mkOpt(A, t.name || t.lang || "Audio track " + (i + 1), P.hls.audioTrack === i, () => {
+        try {
+          P.hls.audioTrack = i;
+        } catch (e) {}
+        buildTracks();
+      });
+    });
+  } else if (natTr && natTr.length > 1) {
+    for (let i = 0; i < natTr.length; i++) {
+      mkOpt(A, natTr[i].label || natTr[i].language || "Track " + (i + 1), natTr[i].enabled, () => {
+        for (let j = 0; j < natTr.length; j++) natTr[j].enabled = j === i;
         buildTracks();
       });
     }
-  } else {
-    mkOpt(A, "Default audio", true, () => {});
   }
   const tt = [...(v.textTracks || [])].filter((t) => t.kind === "subtitles" || t.kind === "captions");
   const anyOn = tt.some((t) => t.mode === "showing");
@@ -2090,6 +2285,7 @@ function buildTracks() {
   tt.forEach((t, i) => {
     mkOpt(S, t.label || "Subtitle " + (i + 1), t.mode === "showing", () => {
       tt.forEach((x, j) => (x.mode = j === i ? "showing" : "disabled"));
+      P.subCode = t.language || t.label || String(i);
       buildTracks();
     });
   });
