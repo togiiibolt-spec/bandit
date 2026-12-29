@@ -1037,6 +1037,16 @@ async function play(type, id, s, e) {
     // original subject while another audio version carries the full movie.
     // Prefer a full-length sibling version automatically.
     if (data.preview) {
+      // A proxy hiccup can hand back only the preview row while the full
+      // source exists; give the same version one fresh look before switching.
+      await new Promise((r) => setTimeout(r, 400));
+      const retry = await tryStream(streamId);
+      if (no !== playNo) return;
+      if (retry.ok && (retry.data.sources || []).length && !retry.data.preview) {
+        data = retry.data;
+      }
+    }
+    if (data.preview) {
       const tracksNow = audioTracksFromContext({ resolved, data });
       for (const cand of tracksNow.slice(0, 8)) {
         const candId = String(cand.subject_id || "");
