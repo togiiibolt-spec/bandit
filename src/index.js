@@ -808,15 +808,18 @@ async function discoverDomain() {
 }
 
 const streamCache = new Map();
-const STREAM_CACHE_TTL = 4 * 60 * 1000;
+// Keep resolved source metadata long enough that per-segment /dash redirects
+// don't re-run the slow MovieBox lookup on every chunk. New plays use
+// fetchStreams(..., { force: true }) so they still get a fresh signature.
+const STREAM_CACHE_TTL = 5 * 60 * 1000;
 const streamPending = new Map();
 
-async function fetchStreams(subjectId, se, ep) {
+async function fetchStreams(subjectId, se, ep, opts = {}) {
   const season = parseInt(se, 10) || 0;
   const episode = parseInt(ep, 10) || 0;
   const cacheKey = `${subjectId}|${season}|${episode}`;
   const cached = streamCache.get(cacheKey);
-  if (cached && Date.now() - cached.at < STREAM_CACHE_TTL) return cached.value;
+  if (!opts.force && cached && Date.now() - cached.at < STREAM_CACHE_TTL) return cached.value;
   if (streamPending.has(cacheKey)) return streamPending.get(cacheKey);
 
   const job = (async () => {
@@ -887,6 +890,16 @@ function normalizeAudioTracks(dubs, currentSubjectId) {
   return out;
 }
 
+function parseDurationSeconds(raw) {
+  if (typeof raw === "number" && isFinite(raw)) return raw;
+  const text = String(raw || "").trim();
+  if (!text) return 0;
+  if (/^\d+(?:\.\d+)?$/.test(text)) return Number(text);
+  const m = /(?:(\d+)h)?\s*(?:(\d+)m)?\s*(?:(\d+)s)?/i.exec(text);
+  if (!m) return 0;
+  return (Number(m[1]) || 0) * 3600 + (Number(m[2]) || 0) * 60 + (Number(m[3]) || 0);
+}
+
 async function fetchStreamsUncached(subjectId, season, episode) {
   const startedAt = Date.now();
   let [playInfo, res480, detail] = await Promise.all([
@@ -902,6 +915,16 @@ async function fetchStreamsUncached(subjectId, season, episode) {
       fetchResourceTiers(subjectId, season, episode),
     ]);
   }
+
+  const expectedDuration = Math.round(
+    Number(detail?.durationSeconds) || parseDurationSeconds(detail?.duration) || 0
+  );
+  const isMovie = Number(detail?.subjectType) === 1 || (season === 0 && episode === 0);
+  const looksPreview = (url, seconds) => {
+    if (/\/preview\//i.test(String(url || ""))) return true;
+    const dur = Number(seconds) || 0;
+    return !!(isMovie && expectedDuration > 1200 && dur > 0 && dur < expectedDuration * 0.5);
+  };
 
   const collectMp4 = (data) => {
     const out = [];
@@ -919,6 +942,8 @@ async function fetchStreamsUncached(subjectId, season, episode) {
         size_bytes: r.size || null,
         id: r.resourceId || null,
         kind: "mp4",
+        preview: looksPreview(url, r.duration),
+        duration: Number(r.duration) || null,
       });
     }
     return out;
@@ -1006,6 +1031,7 @@ async function fetchStreamsUncached(subjectId, season, episode) {
       .split(",")
       .map((n) => parseInt(n, 10))
       .filter(Boolean);
+    const stPreview = looksPreview(st.url, st.duration);
     if (fmt === "DASH") {
       const resNum = resList.length ? Math.max(...resList) : 0;
       addSource({
@@ -1017,6 +1043,8 @@ async function fetchStreamsUncached(subjectId, season, episode) {
         size_bytes: st.size || null,
         id: st.id || null,
         kind: "dash",
+        preview: stPreview,
+        duration: Number(st.duration) || null,
       });
     } else if (fmt === "HLS") {
       if (!resList.length) {
@@ -1029,6 +1057,8 @@ async function fetchStreamsUncached(subjectId, season, episode) {
           size_bytes: st.size || null,
           id: st.id || null,
           kind: "hls",
+          preview: stPreview,
+          duration: Number(st.duration) || null,
         });
       } else {
         for (const resNum of resList) {
@@ -1041,6 +1071,8 @@ async function fetchStreamsUncached(subjectId, season, episode) {
             size_bytes: st.size || null,
             id: st.id || null,
             kind: "hls",
+            preview: stPreview,
+            duration: Number(st.duration) || null,
           });
         }
       }
@@ -1055,6 +1087,8 @@ async function fetchStreamsUncached(subjectId, season, episode) {
         size_bytes: st.size || null,
         id: st.id || null,
         kind: fmt.toLowerCase(),
+        preview: stPreview,
+        duration: Number(st.duration) || null,
       });
     }
   }
@@ -1070,6 +1104,8 @@ async function fetchStreamsUncached(subjectId, season, episode) {
     streamId: playStreams[0]?.id || null,
     playInfo,
     audioTracks: normalizeAudioTracks(detail?.dubs, subjectId),
+    preview: sources.length > 0 && sources.every((s) => s.preview === true),
+    durationSeconds: expectedDuration || null,
   };
 }
 
@@ -1079,13 +1115,43 @@ async function handleStreamApi(subjectId, params) {
 
   let result;
   try {
-    result = await fetchStreams(subjectId, se, ep);
+    result = await fetchStreams(subjectId, se, ep, { force: true });
   } catch (err) {
     return json({ error: `Stream lookup failed: ${err.message || err}` }, 502);
   }
-  const { sources, streamId, playInfo, audioTracks } = result;
+  const { sources, streamId, playInfo, audioTracks, preview, durationSeconds } = result;
 
   if (!sources.length) return json({ error: "No streams found" }, 404);
+
+  // Audio versions belong to the original subject's detail record. When the
+  // requested subject is a dub, merge its own dubs with the original's so the
+  // selector never collapses to a single "Original Audio" row.
+  let mergedTracks = audioTracks || [];
+  const detailPath = params.get("detail_path") || "";
+  if (/^\d+$/.test(detailPath) && detailPath !== String(subjectId)) {
+    const originalDetail = await mbDetail(detailPath).catch(() => null);
+    if (originalDetail && Array.isArray(originalDetail.dubs) && originalDetail.dubs.length) {
+      mergedTracks = normalizeAudioTracks(
+        originalDetail.dubs,
+        originalDetail.subjectId || detailPath
+      );
+    }
+  }
+  if (mergedTracks.length <= 1 && String(detailPath || "") !== String(subjectId)) {
+    const ownDetail = await mbDetail(subjectId).catch(() => null);
+    if (ownDetail && Array.isArray(ownDetail.dubs) && ownDetail.dubs.length) {
+      mergedTracks = normalizeAudioTracks(ownDetail.dubs, ownDetail.subjectId || subjectId);
+    }
+  }
+  if (!mergedTracks.length) mergedTracks = normalizeAudioTracks([], detailPath || subjectId);
+  // Make sure the selected version itself is always selectable.
+  const currentId = String(subjectId);
+  if (currentId && !mergedTracks.some((t) => String(t.subject_id) === currentId)) {
+    mergedTracks = [
+      { subject_id: currentId, language: "Current audio", code: null, original: false },
+      ...mergedTracks,
+    ];
+  }
 
   // Every tier the catalogue advertises (including 1080p) for the quality menu,
   // plus the tiers that actually have a playable link.
@@ -1121,18 +1187,24 @@ async function handleStreamApi(subjectId, params) {
     console.error("Subtitle fetch failed:", err);
   }
 
-  return json({
-    subject_id: subjectId,
-    detail_path: params.get("detail_path") || subjectId,
-    season: parseInt(se, 10) || 0,
-    episode: parseInt(ep, 10) || 0,
-    stream_domain: "https://mzfi.me",
-    count: sources.length,
-    available_resolutions: [...advertised].sort((a, b) => b - a),
-    sources,
-    audio_tracks: audioTracks || normalizeAudioTracks([], subjectId),
-    subtitles,
-  });
+  return json(
+    {
+      subject_id: subjectId,
+      detail_path: params.get("detail_path") || subjectId,
+      season: parseInt(se, 10) || 0,
+      episode: parseInt(ep, 10) || 0,
+      stream_domain: "https://mzfi.me",
+      count: sources.length,
+      available_resolutions: [...advertised].sort((a, b) => b - a),
+      sources,
+      audio_tracks: mergedTracks,
+      preview: !!preview,
+      duration_seconds: durationSeconds || null,
+      subtitles,
+    },
+    200,
+    { noStore: true }
+  );
 }
 
 // ══════════════════════════════════════════════════════════════════
@@ -1258,8 +1330,26 @@ const mediaType = (file) => {
   return MEDIA_TYPES[ext] || "application/octet-stream";
 };
 
-function cdnFetch(target, cdnHeaders) {
-  return fetch(target, { headers: cdnHeaders, redirect: "follow" });
+async function cdnFetch(target, cdnHeaders) {
+  let lastErr = null;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const res = await fetch(target, { headers: cdnHeaders, redirect: "follow" });
+      if ((res.status === 429 || res.status >= 500) && attempt === 0) {
+        try { await res.arrayBuffer(); } catch {}
+        await new Promise((r) => setTimeout(r, 200));
+        continue;
+      }
+      return res;
+    } catch (err) {
+      lastErr = err;
+      if (attempt === 0) {
+        await new Promise((r) => setTimeout(r, 200));
+        continue;
+      }
+    }
+  }
+  throw lastErr || new Error("CDN fetch failed");
 }
 
 // Rewrite a media playlist so every segment resolves back through this proxy
@@ -1591,14 +1681,15 @@ function srtToVtt(input) {
 // Helpers
 // ══════════════════════════════════════════════════════════════════
 
-function json(body, status = 200) {
+function json(body, status = 200, opts = {}) {
   const headers = {
     "Content-Type": "application/json",
     ...CORS,
   };
-  // Cache the cheap read endpoints at the edge; never cache errors.
+  // Never cache signed stream URLs or TMDB playback resolution; those carry
+  // short-lived CDN cookies and must be fetched fresh on every play.
   headers["Cache-Control"] =
-    status >= 400
+    status >= 400 || opts.noStore
       ? "no-store"
       : "public, s-maxage=60, stale-while-revalidate=600";
   return new Response(JSON.stringify(body, null, 2), { status, headers });

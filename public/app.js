@@ -20,6 +20,23 @@ const IMG = "https://image.tmdb.org/t/p/";
 const API_BASE = String(window.__BANDIT_API_BASE__ || "").replace(/\/+$/, "");
 const STREAM_BASE = String(window.__BANDIT_STREAM_BASE__ || "").replace(/\/+$/, "");
 
+/* Retry transient network errors (QUIC resets, cold edge) for API GETs. */
+async function apiFetch(url, opts = {}, tries = 3) {
+  let last = null;
+  for (let i = 0; i < tries; i++) {
+    try {
+      const r = await fetch(url, opts);
+      if (r.ok || r.status < 500) return r;
+      last = r;
+    } catch (e) {
+      last = e;
+    }
+    if (i < tries - 1) await new Promise((res) => setTimeout(res, 350 * (i + 1)));
+  }
+  if (last instanceof Error) throw last;
+  return last;
+}
+
 /* ========== TMDB client (proxied through the Bandit backend) ========== */
 const cache = new Map();
 function tmdb(path, params = {}) {
@@ -31,7 +48,7 @@ function tmdb(path, params = {}) {
   if (!cache.has(url)) {
     cache.set(
       url,
-      fetch(url)
+      apiFetch(url)
         .then((r) => {
           if (!r.ok) throw new Error(r.status === 401 ? "TMDB rejected the API key" : "TMDB error " + r.status);
           return r.json();
@@ -971,7 +988,8 @@ async function play(type, id, s, e) {
       title: x.title,
       year: x.year ? String(x.year) : "",
     });
-    const pr = await fetch(`${API_BASE}/tmdb/play?${pparams.toString()}`);
+    pparams.set("_", String(Date.now()));
+    const pr = await apiFetch(`${API_BASE}/tmdb/play?${pparams.toString()}`, { cache: "no-store" });
     const resolved = await pr.json().catch(() => ({}));
     if (no !== playNo) return;
     if (!pr.ok || !resolved.available) {
@@ -982,11 +1000,14 @@ async function play(type, id, s, e) {
     const pref = audioPrefs.get(x.key);
     const tryStream = async (sid) => {
       const q = new URLSearchParams({
-        detail_path: sid || originalId,
+        detail_path: originalId,
         se: String(se),
         ep: String(ep),
+        _: String(Date.now()),
       });
-      const sr = await fetch(`${API_BASE}/api/stream/${encodeURIComponent(sid || originalId)}?${q.toString()}`);
+      const sr = await apiFetch(`${API_BASE}/api/stream/${encodeURIComponent(sid || originalId)}?${q.toString()}`, {
+        cache: "no-store",
+      });
       const data = await sr.json().catch(() => ({}));
       return { ok: sr.ok, data };
     };
@@ -1012,17 +1033,39 @@ async function play(type, id, s, e) {
       failPlay(x, s, e, label, { reason: data.error || "no_stream" });
       return;
     }
+    // Some MovieBox uploads only expose a 15-minute preview under the
+    // original subject while another audio version carries the full movie.
+    // Prefer a full-length sibling version automatically.
+    if (data.preview) {
+      const tracksNow = audioTracksFromContext({ resolved, data });
+      for (const cand of tracksNow.slice(0, 8)) {
+        const candId = String(cand.subject_id || "");
+        if (!candId || candId === streamId) continue;
+        const alt = await tryStream(candId);
+        if (no !== playNo) return;
+        if (alt.ok && (alt.data.sources || []).length && !alt.data.preview) {
+          streamId = candId;
+          data = alt.data;
+          srOk = true;
+          audioPrefs.set(x.key, { subject_id: candId, language: cand.language || "" });
+          break;
+        }
+      }
+    }
     const sources = (data.sources || []).filter((src) => src && src.url);
     if (!sources.length) {
       failPlay(x, s, e, label, { reason: "no_stream" });
       return;
     }
+    const previewOnly = !!data.preview;
     const resolvedNow = {
       ...resolved,
       subject_id: streamId,
-      detail_path: streamId,
+      detail_path: originalId,
+      original_subject_id: originalId,
     };
     playerOpen(x, s, e, label, start, null, { resolved: resolvedNow, data, sources });
+    if (previewOnly) setTimeout(() => P && P.x === x && pvToast("Preview only — full movie isn't in this source"), 900);
   } catch (err) {
     if (P && P.x) failPlay(P.x, P.s, P.e, P.label, { reason: err.message || String(err) });
     else toast("Could not start playback");
@@ -1147,21 +1190,32 @@ function wake() {
 
 function audioTracksFromContext(ctx) {
   const data = ctx?.data || {};
-  if (Array.isArray(data.audio_tracks) && data.audio_tracks.length) return data.audio_tracks;
   const cur = String(ctx?.resolved?.subject_id || "");
   const out = [];
   const seen = new Set();
-  for (const d of ctx?.resolved?.dubs || []) {
-    if (!d || !d.subjectId) continue;
-    const name = String(d.lanName || d.lanCode || "Audio").trim();
-    if (!d.original && /\bsub(?:s|titles?|bed)?\b/i.test(name) && !/\bdub\b/i.test(name)) continue;
-    const id = String(d.subjectId);
-    if (seen.has(id)) continue;
+  const add = (t) => {
+    if (!t) return;
+    const id = String(t.subject_id || t.subjectId || "");
+    if (!id) return;
+    const name = String(t.language || t.lanName || t.code || t.lanCode || "Audio").trim();
+    if (!t.original && /\bsub(?:s|titles?|bed)?\b/i.test(name) && !/\bdub\b/i.test(name)) return;
+    if (seen.has(id)) return;
     seen.add(id);
-    out.push({ subject_id: id, language: name, code: d.lanCode || null, original: !!d.original });
+    out.push({
+      subject_id: id,
+      language: name,
+      code: t.code || t.lanCode || null,
+      original: !!t.original,
+    });
+  };
+  for (const d of ctx?.resolved?.dubs || []) add(d);
+  for (const t of Array.isArray(data.audio_tracks) ? data.audio_tracks : []) add(t);
+  const orig = String(ctx?.resolved?.original_subject_id || ctx?.resolved?.detail_path || "");
+  if (orig && !out.some((t) => t.subject_id === orig)) {
+    out.unshift({ subject_id: orig, language: "Original Audio", code: null, original: true });
   }
   if (cur && !out.some((t) => t.subject_id === cur)) {
-    out.unshift({ subject_id: cur, language: "Original Audio", code: null, original: true });
+    out.push({ subject_id: cur, language: "Current audio", code: null, original: false });
   }
   return out;
 }
@@ -1401,7 +1455,7 @@ function playerOpen(x, s, e, label, start, manualSrc, ctx, opts) {
       setTimeout(() => {
         if (!P || P.v !== v || v.paused) return;
         if ((v.videoWidth || 0) === 0 && isHevc(srcCodec)) engineFail(P, hevcCopy(P.source));
-      }, 2500);
+      }, 12000);
     }
   });
   v.addEventListener("loadeddata", () => {
@@ -1508,9 +1562,7 @@ function playerOpen(x, s, e, label, start, manualSrc, ctx, opts) {
     }
   } else {
     const hlsGood = P.hlsSources.filter((src) => isH264(src.codec) || !src.codec);
-    const hasHlsJs = !!(window.Hls && window.Hls.isSupported());
-    const nativeHls = !!v.canPlayType("application/vnd.apple.mpegurl");
-    if (hlsGood.length && (hasHlsJs || nativeHls)) {
+    if (hlsGood.length) {
       P.engine = "hls";
       P.levels = [...new Set(hlsGood.map((src) => parseInt(src.resolution, 10) || 0).filter(Boolean))]
         .sort((a, b) => b - a)
@@ -1521,7 +1573,7 @@ function playerOpen(x, s, e, label, start, manualSrc, ctx, opts) {
         P,
         ABSUrl("dash") + `/${encodeURIComponent(ctx.resolved.subject_id)}/${se}/${ep}/master.m3u8`
       );
-    } else if (P.dashSources.length && window.dashjs) {
+    } else if (P.dashSources.length) {
       P.engine = "dash";
       const se = x.type === "tv" ? s : 0,
         ep = x.type === "tv" ? e : 0;
@@ -1529,6 +1581,7 @@ function playerOpen(x, s, e, label, start, manualSrc, ctx, opts) {
         (a, b) => (parseInt(b.resolution, 10) || 0) - (parseInt(a.resolution, 10) || 0)
       )[0];
       P.source = dash;
+      setProvisionalDash(P);
       initDash(
         P,
         dashUrl(ctx.resolved.subject_id, se, ep, parseInt(dash.resolution, 10) || 0, fileFromUrl(dash.url))
@@ -1545,7 +1598,7 @@ function playerOpen(x, s, e, label, start, manualSrc, ctx, opts) {
         .sort((a, b) => b - a)
         .map((h) => ({ index: 0, height: h, bitrate: 0 }));
       initSrc(P);
-    } else if (P.hlsSources.length && (hasHlsJs || nativeHls)) {
+    } else if (P.hlsSources.length) {
       P.engine = "hls";
       const se = x.type === "tv" ? s : 0,
         ep = x.type === "tv" ? e : 0;
@@ -1553,11 +1606,6 @@ function playerOpen(x, s, e, label, start, manualSrc, ctx, opts) {
         P,
         ABSUrl("dash") + `/${encodeURIComponent(ctx.resolved.subject_id)}/${se}/${ep}/master.m3u8`
       );
-    } else if (P.dashSources.length) {
-      P.engine = "dash";
-      P.source = P.dashSources[0];
-      setProvisionalDash(P);
-      engineFail(P, hevcCopy(P.source));
     } else {
       engineFail(P, "No playable stream was returned for this title.");
     }
@@ -1613,9 +1661,36 @@ function initSrc(P) {
   if (!P.resumePaused) v.play().catch(() => {});
 }
 
-function initHls(P, url) {
+function ensureScript(src, check) {
+  return new Promise((resolve) => {
+    try {
+      if (check()) return resolve(true);
+    } catch (e) {}
+    const s = document.createElement("script");
+    s.src = src + (src.includes("?") ? "&" : "?") + "v=" + Date.now();
+    s.async = true;
+    let done = false;
+    const finish = (ok) => {
+      if (done) return;
+      done = true;
+      resolve(!!ok && (() => { try { return !!check(); } catch (e) { return false; } })());
+    };
+    s.onload = () => finish(true);
+    s.onerror = () => finish(false);
+    document.head.appendChild(s);
+    setTimeout(() => finish(true), 8000);
+  });
+}
+
+async function initHls(P, url) {
   const v = P.v;
-  const Hls = window.Hls;
+  let Hls = window.Hls;
+  const nativeHls = !!v.canPlayType("application/vnd.apple.mpegurl");
+  if (!(Hls && Hls.isSupported()) && !nativeHls) {
+    await ensureScript("vendor/hls.min.js", () => !!(window.Hls && window.Hls.isSupported()));
+    if (!P || currentPlayer !== P || P.v !== v) return;
+    Hls = window.Hls;
+  }
   if (Hls && Hls.isSupported()) {
     const hls = new Hls({
       enableWorker: true,
@@ -1674,16 +1749,29 @@ function initHls(P, url) {
     return;
   }
   // Native HLS (Safari / iOS)
-  v.src = url;
-  v.playbackRate = +pEl("pSpeedR").value || 1;
-  if (!P.resumePaused) v.play().catch(() => {});
+  if (nativeHls) {
+    v.src = url;
+    v.playbackRate = +pEl("pSpeedR").value || 1;
+    if (!P.resumePaused) v.play().catch(() => {});
+    return;
+  }
+  engineFail(P, "The HLS player could not be loaded. Try another quality.");
 }
 
 async function initDash(P, url) {
   const v = P.v;
+  const needsHevc = isHevc(P.source?.codec);
   if (!window.dashjs) {
-    engineFail(P, "DASH playback is not available in this browser.");
+    await ensureScript("vendor/dash.all.min.js", () => !!window.dashjs);
+    if (!P || currentPlayer !== P || P.v !== v) return;
+  }
+  if (!window.dashjs) {
+    engineFail(P, "DASH playback could not be loaded. Try another quality.");
     return;
+  }
+  if (needsHevc && !window.HevcDash) {
+    await ensureScript("vendor/hevc/hevc-dash.js", () => !!window.HevcDash);
+    if (!P || currentPlayer !== P || P.v !== v) return;
   }
   const player = window.dashjs.MediaPlayer().create();
   P.dash = player;
@@ -1706,9 +1794,36 @@ async function initDash(P, url) {
       debug: { logLevel: 3 },
     });
   } catch (e) {}
+
+  // HEVC must be wired into dash.js BEFORE the manifest loads; otherwise the
+  // audio adaptation set starts while the video track is rejected (audio-only).
   let cleanup = null;
-  try {
+  if (needsHevc) {
     if (window.HevcDash && window.HevcDash.attachHevcSupport) {
+      try {
+        const base = new URL("vendor/hevc/", location.href).href;
+        cleanup = await window.HevcDash.attachHevcSupport(player, {
+          workerUrl: base + "transcode-worker.js",
+          wasmUrl: base + "hevc-decode.js",
+          wasmBinaryUrl: base + "hevc-decode.wasm",
+          poolSize: 2,
+          adaptiveCompute: true,
+          logLevel: "warn",
+        });
+      } catch (err) {
+        console.warn("HEVC support attach failed:", err);
+      }
+    }
+    if (typeof cleanup !== "function") {
+      if (!P || currentPlayer !== P || P.dash !== player) return;
+      try { player.destroy(); } catch (e) {}
+      P.dash = null;
+      engineFail(P, hevcCopy(P.source, "HEVC transcoder initialization failed"));
+      return;
+    }
+  } else if (window.HevcDash && window.HevcDash.attachHevcSupport) {
+    // Still attach so HEVC renditions listed in a mixed manifest can play.
+    try {
       const base = new URL("vendor/hevc/", location.href).href;
       cleanup = await window.HevcDash.attachHevcSupport(player, {
         workerUrl: base + "transcode-worker.js",
@@ -1718,9 +1833,9 @@ async function initDash(P, url) {
         adaptiveCompute: true,
         logLevel: "warn",
       });
+    } catch (err) {
+      console.warn("HEVC support attach failed:", err);
     }
-  } catch (err) {
-    console.warn("HEVC support attach failed:", err);
   }
   if (!P || currentPlayer !== P || P.dash !== player) {
     try {
@@ -1728,7 +1843,7 @@ async function initDash(P, url) {
     } catch (e) {}
     return;
   }
-  P.hevcCleanup = cleanup;
+  P.hevcCleanup = typeof cleanup === "function" ? cleanup : null;
   player.on(window.dashjs.MediaPlayer.events.STREAM_INITIALIZED, () => {
     if (!P || P.dash !== player) return;
     const infos = player.getBitrateInfoListFor("video") || [];
@@ -1757,6 +1872,19 @@ async function initDash(P, url) {
     const err = ev?.error || {};
     console.warn("DASH error:", err.code, err.message, err);
     if (P.started && err.code !== 27) return;
+    const retries = P.dashRetries || 0;
+    if (!P.started && retries < 1) {
+      P.dashRetries = retries + 1;
+      setTimeout(() => {
+        if (!P || currentPlayer !== P || P.dash !== player || P.started) return;
+        try { player.destroy(); } catch (e) {}
+        try { P.hevcCleanup?.(); } catch (e) {}
+        P.dash = null;
+        P.hevcCleanup = null;
+        initDash(P, url);
+      }, 700);
+      return;
+    }
     engineFail(P, hevcCopy(P.source, err.message));
   });
   player.initialize(v, url, true);
@@ -1770,7 +1898,95 @@ function hevcCopy(source, detail) {
   return "The stream could not be loaded. Try another quality or title.";
 }
 
-function engineFail(P, msg) {
+const h264FallbackCache = new Map();
+
+async function tryH264Fallback(P) {
+  if (!P || !P.ctx || !P.x || P.manualSrc) return false;
+  const x = P.x,
+    s = P.s,
+    e = P.e;
+  const se = x.type === "tv" ? s : 0,
+    ep = x.type === "tv" ? e : 0;
+  const origId = String(
+    P.ctx.resolved?.original_subject_id ||
+      P.ctx.resolved?.detail_path ||
+      P.ctx.resolved?.subject_id ||
+      ""
+  );
+  if (!origId) return false;
+  const dubs =
+    Array.isArray(P.ctx.resolved?.dubs) && P.ctx.resolved.dubs.length
+      ? P.ctx.resolved.dubs
+      : P.audioTracks || [];
+  const seen = new Set([String(P.audioId || P.ctx.resolved?.subject_id || "")]);
+  const ids = [];
+  const pushId = (id, name) => {
+    id = String(id || "");
+    if (!id || seen.has(id)) return;
+    seen.add(id);
+    ids.push({ id, name: String(name || "") });
+  };
+  // Subtitle-only variants tend to be H.264 uploads of the same audio.
+  for (const d of dubs) {
+    const name = String(d.lanName || d.language || "");
+    if (/\bsub/i.test(name)) pushId(d.subjectId || d.subject_id, name);
+  }
+  for (const d of dubs) pushId(d.subjectId || d.subject_id, d.lanName || d.language || "");
+  pushId(origId, "Original Audio");
+  const cacheKey = `${x.key}|${s}|${e}`;
+  const cached = h264FallbackCache.get(cacheKey);
+  const ordered = cached
+    ? [{ id: cached, name: "H.264" }, ...ids.filter((o) => o.id !== cached)]
+    : ids;
+  for (const cand of ordered.slice(0, 12)) {
+    try {
+      const q = new URLSearchParams({
+        detail_path: origId,
+        se: String(se),
+        ep: String(ep),
+        _: String(Date.now()),
+      });
+      const sr = await apiFetch(
+        `${API_BASE}/api/stream/${encodeURIComponent(cand.id)}?${q.toString()}`,
+        { cache: "no-store" },
+        2
+      );
+      const data = await sr.json().catch(() => ({}));
+      if (!sr.ok || data.preview) continue;
+      const sources = (data.sources || []).filter(
+        (src) => src && src.url && (src.kind === "mp4" || src.kind === "hls") && isH264(src.codec)
+      );
+      if (!sources.length) continue;
+      if (!P || currentPlayer !== P) return false;
+      h264FallbackCache.set(cacheKey, cand.id);
+      const at = P.v?.currentTime || P.start || 0;
+      const showing = [...(P.v?.textTracks || [])].find(
+        (t) => t.mode === "showing" && (t.kind === "subtitles" || t.kind === "captions")
+      );
+      const opts = {
+        quality: P.quality,
+        speed: P.v?.playbackRate || 1,
+        volume: P.v?.volume ?? 1,
+        muted: P.v?.muted ?? false,
+        paused: P.v?.paused ?? false,
+        subtitle: showing ? { label: showing.label || "", code: showing.language || "" } : null,
+      };
+      const resolved = {
+        ...P.ctx.resolved,
+        subject_id: cand.id,
+        detail_path: origId,
+        original_subject_id: origId,
+      };
+      playerOpen(x, s, e, P.label, at, null, { resolved, data, sources }, opts);
+      if (P && P.x === x) P.fallbackFromHevc = true;
+      pvToast(`Playing H.264 video${cand.name ? " · " + cand.name : ""}`);
+      return true;
+    } catch (err) {}
+  }
+  return false;
+}
+
+function finishEngineFail(P, msg) {
   if (!P || currentPlayer !== P) return;
   const x = P.x,
     label = P.label,
@@ -1779,6 +1995,36 @@ function engineFail(P, msg) {
   keep();
   P = null;
   failPlay(x, s, e, label, { message: msg });
+}
+
+function engineFail(P, msg) {
+  if (!P || currentPlayer !== P) return;
+  if (
+    !P.fallbackBusy &&
+    !P.manualSrc &&
+    !P.fallbackFromHevc &&
+    (isHevc(P.source?.codec) || /H\.265|HEVC/i.test(String(msg || "")))
+  ) {
+    P.fallbackBusy = true;
+    const target = P;
+    pvToast("Video decode failed — trying H.264 fallback…");
+    tryH264Fallback(target)
+      .then((ok) => {
+        if (ok) return;
+        if (target.fallbackBusy) {
+          target.fallbackBusy = false;
+          finishEngineFail(target, msg);
+        }
+      })
+      .catch(() => {
+        if (target.fallbackBusy) {
+          target.fallbackBusy = false;
+          finishEngineFail(target, msg);
+        }
+      });
+    return;
+  }
+  finishEngineFail(P, msg);
 }
 // engine events fire async; engineFail only aborts the active player instance.
 
@@ -2185,8 +2431,16 @@ async function switchAudio(track) {
       label = P0.label;
     const se = x.type === "tv" ? s : 0,
       ep = x.type === "tv" ? e : 0;
-    const q = new URLSearchParams({ detail_path: newId, se: String(se), ep: String(ep) });
-    const sr = await fetch(`${API_BASE}/api/stream/${encodeURIComponent(newId)}?${q.toString()}`);
+    const origId = String(P0.ctx?.resolved?.original_subject_id || P0.ctx?.resolved?.detail_path || P0.ctx?.resolved?.subject_id || "");
+    const q = new URLSearchParams({
+      detail_path: origId || newId,
+      se: String(se),
+      ep: String(ep),
+      _: String(Date.now()),
+    });
+    const sr = await apiFetch(`${API_BASE}/api/stream/${encodeURIComponent(newId)}?${q.toString()}`, {
+      cache: "no-store",
+    });
     const data = await sr.json().catch(() => ({}));
     if (!P || P !== P0) return;
     const sources = (data.sources || []).filter((src) => src && src.url);
@@ -2200,10 +2454,11 @@ async function switchAudio(track) {
     const resolved = {
       ...(P0.ctx?.resolved || {}),
       subject_id: newId,
-      detail_path: newId,
+      detail_path: origId || newId,
+      original_subject_id: origId || newId,
     };
     playerOpen(x, s, e, label, at, null, { resolved, data, sources }, opts);
-    pvToast(`Audio: ${track.language || "selected"}`);
+    pvToast(`Audio: ${track.language || "selected"}${data.preview ? " (preview only)" : ""}`);
   } catch (err) {
     if (P === P0) {
       P0.audioSwitching = null;

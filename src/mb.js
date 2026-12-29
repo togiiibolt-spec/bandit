@@ -835,10 +835,14 @@ export async function mbDetail(subjectId, env) {
     { env }
   );
   if (res && res.code === 0 && res.data) {
-    detailCache.set(key, { at: Date.now(), value: res.data });
-    if (detailCache.size > 200) {
-      const oldest = [...detailCache.entries()].sort((a, b) => a[1].at - b[1].at)[0];
-      if (oldest) detailCache.delete(oldest[0]);
+    // A detail payload with no dubs is usually a partial proxy response;
+    // don't cache it or the audio selector loses every non-original version.
+    if (Array.isArray(res.data.dubs) && res.data.dubs.length) {
+      detailCache.set(key, { at: Date.now(), value: res.data });
+      if (detailCache.size > 200) {
+        const oldest = [...detailCache.entries()].sort((a, b) => a[1].at - b[1].at)[0];
+        if (oldest) detailCache.delete(oldest[0]);
+      }
     }
     return res.data;
   }

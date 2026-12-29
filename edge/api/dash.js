@@ -54,11 +54,35 @@ export default async function handler(request) {
   if (cookie) cdnHeaders.Cookie = cookie;
   if (range) cdnHeaders.Range = range;
 
-  let upstream;
-  try {
-    upstream = await fetch(target.href, { headers: cdnHeaders, redirect: "follow" });
-  } catch (err) {
-    return json({ error: "CDN fetch failed", detail: String(err && err.message ? err.message : err) }, 502);
+  let upstream = null;
+  let lastErr = null;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      const res = await fetch(target.href, { headers: cdnHeaders, redirect: "follow" });
+      if (res.status === 200 || res.status === 206) {
+        upstream = res;
+        break;
+      }
+      if ((res.status === 429 || res.status >= 500) && attempt < 2) {
+        try { await res.arrayBuffer(); } catch {}
+        await new Promise((r) => setTimeout(r, 150 * (attempt + 1)));
+        continue;
+      }
+      upstream = res;
+      break;
+    } catch (err) {
+      lastErr = err;
+      if (attempt < 2) {
+        await new Promise((r) => setTimeout(r, 150 * (attempt + 1)));
+        continue;
+      }
+    }
+  }
+  if (!upstream) {
+    return json(
+      { error: "CDN fetch failed", detail: String(lastErr && lastErr.message ? lastErr.message : lastErr || "no response") },
+      502
+    );
   }
 
   if (upstream.status !== 200 && upstream.status !== 206) {

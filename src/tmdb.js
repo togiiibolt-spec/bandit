@@ -606,7 +606,8 @@ async function movieboxSubject(detailPath, env) {
     dubs: data.dubs || [],
     title: data.title || null,
   };
-  subjectCache.set(cacheKey, { at: Date.now(), value });
+  // Don't pin an empty/partial dub list for 10 minutes.
+  if (value.dubs.length) subjectCache.set(cacheKey, { at: Date.now(), value });
   return value;
 }
 
@@ -973,13 +974,16 @@ async function play(params, env) {
 
 /* ────────────────────────────── router ────────────────────────────── */
 
-function tmdbJson(body, status = 200) {
+function tmdbJson(body, status = 200, opts = {}) {
   return new Response(JSON.stringify(body, null, 2), {
     status,
     headers: {
       "Content-Type": "application/json",
       "Access-Control-Allow-Origin": "*",
-      "Cache-Control": status >= 400 ? "no-store" : "public, s-maxage=120, stale-while-revalidate=900",
+      "Cache-Control":
+        status >= 400 || opts.noStore
+          ? "no-store"
+          : "public, s-maxage=120, stale-while-revalidate=900",
     },
   });
 }
@@ -992,7 +996,7 @@ export async function handleTMDb(pathname, params, env) {
     if (pathname === "/tmdb/browse") return tmdbJson(await browse(params, env));
     if (pathname === "/tmdb/search") return tmdbJson(await search(params, env));
     if (pathname === "/tmdb/genres") return tmdbJson(await genres(params, env));
-    if (pathname === "/tmdb/play") return tmdbJson(await play(params, env));
+    if (pathname === "/tmdb/play") return tmdbJson(await play(params, env), 200, { noStore: true });
     if (pathname === "/tmdb/catalog") return tmdbJson(await catalog(params, env));
 
     let m = pathname.match(/^\/tmdb\/title\/(movie|tv)\/(\d+)$/);
