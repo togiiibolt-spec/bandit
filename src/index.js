@@ -978,6 +978,14 @@ async function fetchStreamsUncached(subjectId, season, episode) {
     raw = collectMp4(res360);
   }
 
+  // The audio-version list comes from a separate detail call. When all API
+  // calls share a single proxy, the parallel detail request can lose the race
+  // and come back empty; retry it now that the media lookups have settled.
+  if (!detail || !Array.isArray(detail.dubs) || !detail.dubs.length) {
+    const retryDetail = await mbDetail(subjectId).catch(() => null);
+    if (retryDetail) detail = retryDetail;
+  }
+
   const seen = new Set();
   const sources = [];
   const addSource = (s) => {
