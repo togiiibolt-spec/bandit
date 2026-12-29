@@ -8,3 +8,6 @@ firebase-debug.log
 *.log
 tmp_detail.json
 .env
+
+.vercel
+.env*

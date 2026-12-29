@@ -29,7 +29,16 @@ const MIME = {
   ".svg": "image/svg+xml",
   ".png": "image/png",
   ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".webp": "image/webp",
+  ".gif": "image/gif",
   ".ico": "image/x-icon",
+  ".mp4": "video/mp4",
+  ".webm": "video/webm",
+  ".m3u8": "application/vnd.apple.mpegurl",
+  ".mpd": "application/dash+xml",
+  ".ts": "video/mp2t",
+  ".wasm": "application/wasm",
   ".woff2": "font/woff2",
 };
 
@@ -100,7 +109,11 @@ async function handle(req, res) {
   }
 
   const p = url.pathname;
-  const isApi = p.startsWith("/tmdb/") || p.startsWith("/api/") || p.startsWith("/watch/");
+  const isApi =
+    p.startsWith("/tmdb/") ||
+    p.startsWith("/api/") ||
+    p.startsWith("/watch/") ||
+    p.startsWith("/dash/");
   if (!isApi) return serveStatic(req, res, url);
 
   try {

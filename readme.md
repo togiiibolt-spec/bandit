@@ -85,31 +85,44 @@ https://moviebox-stream-proxy.<your-subdomain>.workers.dev
 
 ### Deploy to Vercel
 
-Two runtimes, one shared handler (`src/index.js`) plus the TMDB backend (`src/tmdb.js`):
+One shared handler (`src/index.js`) plus the TMDB backend (`src/tmdb.js`), served through `server.js`:
 
-| Route | Function | Runtime | Why |
-| --- | --- | --- | --- |
-| `/tmdb/*`, JSON catalog routes | `api/index.js` | Node 20 | normal request/response, 60s budget |
-| `/watch/:id` | `api/watch.js` | Edge | media CDN rejects datacenter IPs (HTTP 426) |
-| `/api/stream/:id` | `api/stream.js` | Edge | must share egress with `/watch` |
-| `/api/subtitle` | `api/subtitle.js` | Edge | subtitle CDN uses the same IP rules |
-| `/api/img` | `api/img.js` | Edge | poster proxy + on-the-fly resize |
+| Route | Purpose |
+| --- | --- |
+| `/tmdb/*`, JSON catalog routes | TMDB catalog + MovieBox playback lookup |
+| `/api/stream/:id` | Resolve signed stream URLs (cached at the edge, 60s+ SWR) |
+| `/api/subtitle?u=...` | Subtitle fetch + SRT→VTT conversion |
+| `/watch/:id` | Node Range-capable media proxy |
 
 Catalog content comes from TMDB; playback is resolved against MovieBox.
 
+**MovieBox access:** the signed mobile protocol (`src/mb.js`, HMAC-MD5 request
+signatures, app 4.0.02 headers) is used for search, detail, play-info and
+resources. Datacenter egress (Vercel / Cloudflare) is refused by MovieBox with
+`440 ServiceNotAvailable`, so `src/mb.js` falls back to tunneling those API
+calls through a short-lived public HTTP CONNECT proxy (`src/proxy.js`, Node
+runtime only). Direct access is always tried first on residential egress.
+
+**Separate edge media proxy:** the MovieBox video CDN rejects datacenter
+requests with 426/429 unless the request is bare (only `Range`). Deploy
+`edge/api/watch.js` as its own Vercel project (`bandit-edge`); the web UI sets
+`window.__BANDIT_STREAM_BASE__` to it. It resolves the stream list from
+`/api/stream` (same URL so the CDN cache is shared), then pipes CDN bytes back
+with 206/Range intact.
+
+**Cloudflare Worker:** `npx wrangler deploy` ships the UI plus a Worker that
+proxies `/tmdb/`, `/api/` and `/watch/` to the Vercel deployment when
+`BANDIT_VERCEL_PROXY = "1"`.
+
 ### How the playback bridge resolves a title
 
-`/tmdb/play` merges three MovieBox signals, scores them against the TMDB title,
-and picks the best hit:
-
-1. `subject/search` (keyword search, pages 1–2, `subjectType` 1 = movie / 2 = tv)
-2. `filter?channelId=<1|2|1006>&year=<year>` — every title MovieBox has for that
-   release year, which is what catches big shows the search misses
-3. `filter?channelId=…&page=1..8` — the popular rows, only if 1 and 2 score low
-
-Scoring normalizes titles (drops `[dubs]`, `(Full Movie)`, `S1-S3`, season
-words), requires the main title word to be present, penalises missing words and
-release-year drift, and rejects MovieBox's music bucket (`subjectType 6`).
+`/tmdb/play` searches MovieBox's mobile `subject/search/v2`, ranks hits against
+the TMDB title, and picks the best one. Scoring normalizes titles (drops
+`[dubs]`, `(Full Movie)`, `S1-S3`, season words), requires the main title word,
+penalises missing words, release-year drift and language-dub variants, and
+rejects MovieBox's music bucket (`subjectType 6`). When the matched MovieBox
+entry is metadata-only (zero media rows), `/api/stream` falls back to an
+alternate same-title upload that actually has streams.
 
 Full MovieBox catalog browsing, independent of TMDB:
 

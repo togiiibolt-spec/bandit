@@ -1,2462 +1,3036 @@
-/* Bandit — TMDB catalog, HD streaming. Hash-routed SPA. */
+"use strict";
+/* ========== asset paths ========== */
+const LOGO = "assets/logo.png";
+const ART = {
+  dcBan: "assets/art-dcBan.webp",
+  castle: "assets/art-castle.webp",
+  cnBan: "assets/art-cnBan.webp",
+  doom: "assets/art-doom.webp",
+  marvel: "assets/art-marvel.webp",
+  dc: "assets/art-dc.webp",
+  hp: "assets/art-hp.webp",
+  cn: "assets/art-cn.webp",
+  avengers: "assets/art-avengers.webp",
+  dcHead: "assets/art-dcHead.webp",
+  hpHead: "assets/art-hpHead.webp",
+  cnHead: "assets/art-cnHead.webp",
+};
+const PICS = Array.from({ length: 8 }, (_, i) => `assets/pic${i}.webp`);
+const IMG = "https://image.tmdb.org/t/p/";
+const API_BASE = String(window.__BANDIT_API_BASE__ || "").replace(/\/+$/, "");
+const STREAM_BASE = String(window.__BANDIT_STREAM_BASE__ || "").replace(/\/+$/, "");
 
-const $ = (sel, root = document) => root.querySelector(sel);
+/* ========== TMDB client (proxied through the Bandit backend) ========== */
+const cache = new Map();
+function tmdb(path, params = {}) {
+  const q = new URLSearchParams({ path });
+  Object.entries({ language: "en-US", ...params }).forEach(([k, v]) => {
+    if (v !== "" && v != null) q.set(k, v);
+  });
+  const url = `${API_BASE}/tmdb/raw?${q.toString()}`;
+  if (!cache.has(url)) {
+    cache.set(
+      url,
+      fetch(url)
+        .then((r) => {
+          if (!r.ok) throw new Error(r.status === 401 ? "TMDB rejected the API key" : "TMDB error " + r.status);
+          return r.json();
+        })
+        .catch((e) => {
+          cache.delete(url);
+          throw e;
+        })
+    );
+  }
+  return cache.get(url);
+}
+const known = new Map(); // every title seen, used for typo matching
+function item(r, type) {
+  const t = r.media_type || type || (r.title ? "movie" : "tv");
+  if (t !== "movie" && t !== "tv") return null;
+  const x = {
+    type: t,
+    id: r.id,
+    title: r.title || r.name || "Untitled",
+    poster: r.poster_path || "",
+    backdrop: r.backdrop_path || "",
+    year: +(r.release_date || r.first_air_date || "").slice(0, 4) || 0,
+    vote: Math.round((r.vote_average || 0) * 10) / 10,
+    overview: r.overview || "",
+    genres: r.genre_ids || (r.genres || []).map((g) => g.id),
+    pop: r.popularity || 0,
+    date: r.release_date || r.first_air_date || "",
+  };
+  x.key = t + ":" + x.id;
+  known.set(x.key, x);
+  return x;
+}
+const items = (d, type) =>
+  (d.results || []).map((r) => item(r, type)).filter((x) => x && (x.poster || x.backdrop) && (!me().kids || kidSafe(x)));
+const kidSafe = (x) =>
+  x.genres.some((g) => [16, 10751, 10762].includes(g)) && !x.genres.some((g) => [27, 80, 53, 10752].includes(g));
+const list = (path, params, type) => tmdb(path, params).then((d) => items(d, type));
+const uniq = (a) => [...new Map(a.filter(Boolean).map((x) => [x.key, x])).values()];
+
+/* genre name -> [movie ids, tv ids] */
+const G = {
+  Action: [28, 10759],
+  Adventure: [12, 10759],
+  Animation: [16, 16],
+  Comedy: [35, 35],
+  Crime: [80, 80],
+  Documentary: [99, 99],
+  Drama: [18, 18],
+  Family: [10751, 10751],
+  Fantasy: [14, 10765],
+  Horror: [27, 0],
+  Mystery: [9648, 9648],
+  Romance: [10749, 0],
+  "Sci-Fi": [878, 10765],
+  Thriller: [53, 0],
+  War: [10752, 10768],
+  Western: [37, 37],
+};
+const GENRES = Object.keys(G);
+const genreName = (id) => GENRES.find((g) => G[g].includes(id));
+
+function discover(type, f = {}) {
+  const p = { include_adult: false, page: f.page || 1, sort_by: "popularity.desc" },
+    m = type === "movie",
+    date = m ? "primary_release_date" : "first_air_date";
+  if (f.genres?.length) {
+    const ids = f.genres.map((g) => G[g][m ? 0 : 1]);
+    if (ids.some((i) => !i)) return Promise.resolve([]);
+    p.with_genres = ids.join(",");
+  }
+  if (f.sort === "score") {
+    p.sort_by = "vote_average.desc";
+    p["vote_count.gte"] = m ? 1500 : 500;
+  }
+  if (f.sort === "year") {
+    p.sort_by = date + ".desc";
+    p[date + ".lte"] = new Date().toISOString().slice(0, 10);
+    p["vote_count.gte"] = 20;
+  }
+  if (f.from) {
+    p[date + ".gte"] = f.from + "-01-01";
+    p[date + ".lte"] = f.to + "-12-31";
+  }
+  if (f.max) p["with_runtime.lte"] = f.max;
+  if (f.lang) p.with_original_language = f.lang;
+  return list("/discover/" + type, p, type);
+}
+const HUBS = {
+  marvel: { name: "Marvel", brand: true, icon: ART.marvel, head: ART.marvel, banners: [ART.doom, ART.avengers], companies: "420|7505", avengers: 86311 },
+  dc: { name: "DC", brand: true, icon: ART.dc, head: ART.dcHead, banners: [ART.dcBan], companies: "429|9993|128064|184898" },
+  hp: { name: "Harry Potter", brand: true, icon: ART.hp, head: ART.hpHead, banners: [ART.castle] },
+  cn: { name: "Cartoon Network", brand: true, icon: ART.cn, head: ART.cnHead, banners: [ART.cnBan], network: 56 },
+  movies: { name: "Movies", hue: 255, type: ["movie"] },
+  series: { name: "Series", hue: 215, type: ["tv"] },
+  anime: { name: "Anime", hue: 335, type: ["tv", "movie"], f: { genres: ["Animation"], lang: "ja" } },
+  kdrama: { name: "K-Drama", hue: 175, type: ["tv"], f: { genres: ["Drama"], lang: "ko" } },
+  family: { name: "Family", hue: 35, type: ["movie", "tv"], f: { genres: ["Family"] } },
+};
+const mix = (a, b) => uniq(Array.from({ length: Math.max(a.length, b.length) }, (_, i) => [a[i], b[i]]).flat());
+async function both(types, f) {
+  const r = await Promise.all(types.map((t) => discover(t, f)));
+  return mix(r[0], r[1] || []);
+}
+
+/* ========== browser database (profiles, lists, progress) ========== */
+const KEY = "vily.db.v2";
+const profile = (id, name, color) => ({ id, name, color, list: [], likes: {}, seen: [], progress: {}, recent: [] });
+const fresh = () => ({ current: "p1", videos: {}, profiles: [profile("p1", "You", "#55555a")] });
+const AVATARS = ["#55555a", "#8a6d2f", "#2f6d62", "#8a3b3b", "#3b5f8a"];
+let DB;
+try {
+  DB = JSON.parse(localStorage.getItem(KEY)) || fresh();
+} catch (e) {
+  DB = fresh();
+}
+DB.profiles.forEach((p) => {
+  if (!AVATARS.includes(p.color)) p.color = AVATARS[0];
+});
+const save = () => {
+  try {
+    localStorage.setItem(KEY, JSON.stringify(DB));
+  } catch (e) {}
+};
+const me = () => DB.profiles.find((p) => p.id === DB.current) || DB.profiles[0];
+const slim = (x) => ({ key: x.key, type: x.type, id: x.id, title: x.title, poster: x.poster, backdrop: x.backdrop, year: x.year, vote: x.vote, genres: x.genres, overview: "" });
+function toggleList(x) {
+  const l = me().list,
+    i = l.findIndex((y) => y.key === x.key);
+  i < 0 ? l.unshift(slim(x)) : l.splice(i, 1);
+  save();
+  return i < 0;
+}
+function seen(x) {
+  const p = me();
+  p.seen = [slim(x), ...p.seen.filter((y) => y.key !== x.key)].slice(0, 20);
+  save();
+}
+function remember(q) {
+  q = (q || "").trim();
+  if (q.length < 2) return;
+  const p = me();
+  p.recent = [q, ...p.recent.filter((r) => r.toLowerCase() !== q.toLowerCase())].slice(0, 6);
+  save();
+}
+
+/* ========== helpers ========== */
+const $ = (s, r = document) => r.querySelector(s),
+  app = $("#app");
 const esc = (s) =>
-  String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
-
-const fmtTime = (sec) => {
-  sec = Math.max(0, Math.floor(sec || 0));
-  const h = Math.floor(sec / 3600);
-  const m = Math.floor((sec % 3600) / 60);
-  const s = sec % 60;
-  return h ? `${h}:${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}` : `${m}:${String(s).padStart(2, "0")}`;
+  String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const IC = {
+  menu: '<path d="M4 7h16M4 12h16M4 17h16"/>',
+  search: '<circle cx="11" cy="11" r="7"/><path d="m16.5 16.5 4 4"/>',
+  mark: '<path d="M6 4h12v17l-6-4-6 4z"/>',
+  mic: '<rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/>',
 };
-const fmtRuntime = (min) => {
-  if (!min) return "";
-  const h = Math.floor(min / 60);
-  const m = min % 60;
-  return h ? `${h}h ${m}m` : `${m}m`;
-};
-const fmtSize = (bytes) => {
-  const n = Number(bytes);
-  if (!n) return "";
-  const gb = n / 1024 ** 3;
-  return gb >= 1 ? `${gb.toFixed(1)} GB` : `${Math.round(n / 1024 ** 2)} MB`;
-};
+const icon = (n) => `<svg viewBox="0 0 24 24">${IC[n]}</svg>`;
+let toastT;
+function toast(t) {
+  const e = $("#toast");
+  e.textContent = t;
+  e.classList.add("on");
+  clearTimeout(toastT);
+  toastT = setTimeout(() => e.classList.remove("on"), 2000);
+}
+const img = (path, size, alt = "") => (path ? `<img loading="lazy" alt="${esc(alt)}" src="${IMG}${size}${path}">` : `<div class="ph">${esc(alt || "No image")}</div>`);
+function card(x, o = {}) {
+  known.set(x.key, known.get(x.key) || x);
+  const pic = o.wide ? img(x.backdrop || x.poster, "w500", x.title) : img(x.poster, "w342", x.title);
+  return `<button class="card ${o.wide ? "w" : ""}" data-go="title/${x.type}/${x.id}" aria-label="${esc(x.title)}">${pic}${x.year === new Date().getFullYear() ? '<i class="tag">New</i>' : ""}<span class="dot" role="button" data-menu="${x.key}" aria-label="Options">⋮</span>${o.extra || ""}</button>`;
+}
+const row = (title, inner, cls = "", more = "") =>
+  inner
+    ? `<section><h2>${title}${more ? `<small data-go="${more}">See all ›</small>` : ""}</h2><div class="rw"><button class="arr" data-scroll="-1" style="left:0" aria-label="Scroll left">‹</button><div class="row ${cls}">${inner}</div><button class="arr" data-scroll="1" style="right:0" aria-label="Scroll right">›</button></div></section>`
+    : "";
+const cards = (l, o) => (l || []).map((x) => card(x, o)).join("");
+const grid = (l) => `<div class="grid">${cards(l)}</div>`;
+const LABEL = { Family: "Kids & Family" };
+const tile = (g) => `<button class="tile" data-go="genre/${g}"><span>${LABEL[g] || g}</span></button>`;
+const genreRow = () => row("Browse by Genre", GENRES.map(tile).join(""));
+function categories() {
+  app.innerHTML = `<div class="page"><h2>Categories</h2><div class="tiles">${GENRES.map(tile).join("")}</div></div>`;
+}
+const hubRow = () =>
+  row(
+    "Explore",
+    Object.entries(HUBS)
+      .filter(([, h]) => h.brand)
+      .map(([k, h]) =>
+        h.brand
+          ? `<button class="circ pic" data-go="hub/${k}" aria-label="${h.name}"><img src="${h.icon}" alt="${h.name}"></button>`
+          : `<button class="circ" data-go="hub/${k}">${h.name}</button>`
+      )
+      .join("")
+  );
+const skeleton = () => '<div class="page"><div class="skel" style="height:50vh"></div><div class="skel"></div></div>';
+const message = (t, retry) =>
+  `<div class="page empty">${t}<div class="btns" style="justify-content:center">${retry ? '<button class="btn p" data-act="retry">Try again</button>' : ""}<button class="btn" data-go="home">Home</button></div></div>`;
+const hm = (m) => (m ? (m >= 60 ? `${m / 60 | 0}h ` : "") + (m % 60) + "m" : "");
 
-/* ────────────────────────── storage ────────────────────────── */
+/* title logo artwork from TMDB, falls back to text */
+async function logoPath(x, data) {
+  const d = data || (await tmdb(`/${x.type}/${x.id}/images`, { language: "", include_image_language: "en,null" }));
+  const l = d.logos || [];
+  return (l.find((i) => i.iso_639_1 === "en" && !/\.svg$/.test(i.file_path)) || l.find((i) => !/\.svg$/.test(i.file_path)))?.file_path || "";
+}
+const titleArt = (x, logo, tag = "div") => (logo ? `<${tag}><img class="lg" src="${IMG}w500${logo}" alt="${esc(x.title)}"></${tag}>` : `<${tag} class="tl">${esc(x.title)}</${tag}>`);
 
-const LS = {
-  progress: "bd:progress",
-  prefs: "bd:prefs",
-  read(k, f) {
-    try {
-      return JSON.parse(localStorage.getItem(k)) ?? f;
-    } catch {
-      return f;
-    }
-  },
-  write(k, v) {
-    try {
-      localStorage.setItem(k, JSON.stringify(v));
-    } catch {}
-  },
-};
-const getProgress = () => LS.read(LS.progress, {});
-function saveProgress(key, patch) {
-  const all = getProgress();
-  all[key] = { ...(all[key] || {}), ...patch, updated: Date.now() };
-  const entries = Object.entries(all).sort((a, b) => b[1].updated - a[1].updated).slice(0, 60);
-  LS.write(LS.progress, Object.fromEntries(entries));
+function header() {
+  const p = me();
+  $("#hd").innerHTML = `<button class="ib" data-act="menu" aria-label="Menu">${icon("menu")}</button><button class="logo" data-go="home" aria-label="Banoit home"><img src="${LOGO}" alt="Banoit"></button><span class="sp"></span><button class="ib" data-go="search" aria-label="Search">${icon("search")}</button><button class="ib" data-go="mylist" aria-label="My List">${icon("mark")}</button><button class="ib" data-act="profiles" aria-label="Profiles"><span class="av" style="background:${p.color}">${esc(p.name[0].toUpperCase())}</span></button>`;
 }
 
-/* my list */
-const LS_LIST = "bandit:list";
-const getList = () => LS.read(LS_LIST, []);
-function inList(type, id) {
-  return getList().some((m) => m.type === type && String(m.id) === String(id));
+/* ========== pages ========== */
+let token = 0,
+  heroT,
+  heroI = 0,
+  heroList = [];
+const meta = (x) => `<div class="meta">${x.age ? `<span class="badge">${esc(x.age)}</span>` : ""}${x.length ? `<span>${x.length}</span>` : ""}${x.year ? `<span>${x.year}</span>` : ""}${x.vote ? `<span>★ ${x.vote}</span>` : ""}</div>`;
+function heroHTML() {
+  const x = heroList[heroI];
+  return `<img class="bg" alt="" src="${IMG}w1280${x.backdrop}"><div class="hi">${titleArt(x, x.logo)}<div class="meta"><span class="badge t">TOP 10</span><b style="color:#fff">${x.type === "tv" ? "Series" : "Movie"} trending now</b></div>${meta(x)}<p class="ov">${esc(x.overview)}</p><div class="btns two"><button class="btn p" data-play="${x.type}/${x.id}">▶ <span>Watch Now</span></button><button class="btn" data-go="title/${x.type}/${x.id}">ⓘ Details</button></div></div><div class="dots">${heroList.map((_, i) => `<button data-dot="${i}" class="${i === heroI ? "on" : ""}" aria-label="Slide ${i + 1}"></button>`).join("")}</div>`;
 }
-function toggleList(item) {
-  let list = getList();
-  const has = list.some((m) => m.type === item.type && String(m.id) === String(item.id));
-  if (has) list = list.filter((m) => !(m.type === item.type && String(m.id) === String(item.id)));
-  else list.unshift({ ...item, added: Date.now() });
-  LS.write(LS_LIST, list.slice(0, 100));
-  notify(has ? "Removed from My List" : "Added to My List");
-  return !has;
-}
-
-/* embed paths: /movie/:id and /tv/:id/s/e (iframe friendly) */
-function parseEmbedPath(pathname = location.pathname) {
-  const p = String(pathname || "").replace(/\/+$/, "");
-  let m = p.match(/^\/movie\/(\d+)$/);
-  if (m) return { type: "movie", id: m[1], slug: `movie-${m[1]}`, se: 0, ep: 0 };
-  m = p.match(/^\/tv\/(\d+)(?:\/(\d+))?(?:\/(\d+))?$/);
-  if (m) return { type: "tv", id: m[1], slug: `tv-${m[1]}`, se: Number(m[2] || 1) || 1, ep: Number(m[3] || 1) || 1 };
-  return null;
-}
-const EMBED = parseEmbedPath();
-function embedUrlFor(ctx) {
-  const base = location.origin;
-  if (ctx.type === "tv") return `${base}/tv/${ctx.id}/${ctx.se}/${ctx.ep}`;
-  return `${base}/movie/${ctx.id}`;
-}
-function goWatch(slug, se, ep, mb) {
-  const [type, id] = splitSlug(slug);
-  const params = new URLSearchParams({ se: String(se), ep: String(ep) });
-  if (mb) params.set("mb", mb);
-  if (EMBED && type && id) {
-    const path = type === "tv" ? `/tv/${id}/${se || 1}/${ep || 1}` : `/movie/${id}`;
-    const q = mb ? `?mb=${encodeURIComponent(mb)}` : "";
-    history.replaceState(null, "", path + q);
-    openPlayer(slug, params);
-    return;
-  }
-  location.hash = `#/watch/${slug}?se=${se}&ep=${ep}${mb ? `&mb=${encodeURIComponent(mb)}` : ""}`;
-}
-
-/* ────────────────────────── API client ────────────────────────── */
-
-async function api(path) {
-  const API_BASE = String(window.__BANDIT_API_BASE__ || "").replace(/\/+$/, "");
-  const res = await fetch(`${API_BASE}${path}`);
-  const text = await res.text();
-  let data;
-  try {
-    data = JSON.parse(text);
-  } catch {
-    throw new Error(`Bad response from ${path} (${res.status})`);
-  }
-  if (!res.ok) {
-    const raw = String(data?.error || `Request failed (${res.status})`).replace(/movie\s*box/gi, "source");
-    const err = new Error(raw);
-    err.status = res.status;
-    err.data = data;
-    throw err;
-  }
-  return data;
-}
-
-const cache = { home: null, titles: new Map(), seasons: new Map(), genres: new Map(), logos: new Map() };
-
-const getHome = () => (cache.home ||= api("/tmdb/home"));
-async function getLogo(type, id) {
-  const key = `${type}-${id}`;
-  if (!cache.logos.has(key)) cache.logos.set(key, api(`/tmdb/logo/${type}/${id}`).then((d) => d.logo_url || null).catch(() => null));
-  return cache.logos.get(key);
-}
-function logoTag(url, alt, cls = "title-logo") {
-  if (!url) return "";
-  return `<img class="${cls}" src="${esc(url)}" alt="${esc(alt || "")}" onerror="this.remove()" />`;
-}
-async function getTitle(type, id) {
-  const key = `${type}-${id}`;
-  if (!cache.titles.has(key)) cache.titles.set(key, api(`/tmdb/title/${type}/${id}`));
-  return cache.titles.get(key);
-}
-async function getSeason(tvId, seasonNumber) {
-  const key = `${tvId}-${seasonNumber}`;
-  if (!cache.seasons.has(key)) cache.seasons.set(key, api(`/tmdb/season/${tvId}/${seasonNumber}`));
-  return cache.seasons.get(key);
-}
-async function getGenres(type) {
-  if (!cache.genres.has(type)) cache.genres.set(type, api(`/tmdb/genres?type=${type}`));
-  return cache.genres.get(type);
-}
-const resolvePlay = (params) => api(`/tmdb/play?${new URLSearchParams(params).toString()}`);
-
-/* ────────────────────────── shared UI ────────────────────────── */
-
-const view = $("#view");
-const topbar = $("#topbar");
-
-/* ────────────────────────── TV / D-pad navigation ────────────────────────── */
-
-const FOCUS_SEL = 'a[href],button:not([disabled]):not([hidden]),[tabindex="0"]:not([hidden]),select:not([hidden]),input[type="range"]:not([hidden])';
-
-function visibleFocusables(root) {
-  return [...root.querySelectorAll(FOCUS_SEL)].filter((el) => {
-    if (el.closest("[hidden]") || el.closest(".ui.hide")) return false;
-    const r = el.getBoundingClientRect();
-    const cs = getComputedStyle(el);
-    return r.width > 1 && r.height > 1 && cs.visibility !== "hidden" && cs.display !== "none" && cs.opacity !== "0";
-  });
-}
-
-function focusEl(el) {
-  if (!el) return;
-  try {
-    el.focus({ preventScroll: true });
-  } catch {
-    el.focus();
-  }
-  el.scrollIntoView({ block: "nearest", inline: "nearest", behavior: "smooth" });
-}
-
-function spatialMove(key, root = document) {
-  const dirs = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] };
-  const d = dirs[key];
-  if (!d) return false;
-  const list = visibleFocusables(root);
-  if (!list.length) return false;
-  const cur = document.activeElement;
-  if (!cur || !list.includes(cur)) {
-    const start = list.find((el) => el.matches(".tab.on")) || list[0];
-    focusEl(start);
-    return true;
-  }
-  const cr = cur.getBoundingClientRect();
-  const cx = cr.left + cr.width / 2;
-  const cy = cr.top + cr.height / 2;
-  const [dxDir, dyDir] = d;
-  let best = null;
-  let bestScore = Infinity;
-  for (const el of list) {
-    if (el === cur) continue;
-    const r = el.getBoundingClientRect();
-    const dx = r.left + r.width / 2 - cx;
-    const dy = r.top + r.height / 2 - cy;
-    let primary, perp;
-    if (dxDir) {
-      if (dx * dxDir <= 6) continue;
-      const overlap = Math.min(cr.bottom, r.bottom) - Math.max(cr.top, r.top);
-      if (overlap < -Math.min(cr.height, r.height) * 0.3 && Math.abs(dy) > Math.min(cr.height, r.height) * 0.9) continue;
-      primary = Math.abs(dx);
-      perp = Math.abs(dy);
-    } else {
-      if (dy * dyDir <= 6) continue;
-      const overlap = Math.min(cr.right, r.right) - Math.max(cr.left, r.left);
-      if (overlap < -Math.min(cr.width, r.width) * 0.3 && Math.abs(dx) > Math.min(cr.width, r.width) * 0.9) continue;
-      primary = Math.abs(dy);
-      perp = Math.abs(dx);
-    }
-    const score = primary + perp * 2.4;
-    if (score < bestScore) {
-      bestScore = score;
-      best = el;
-    }
-  }
-  if (!best) return false;
-  focusEl(best);
-  return true;
-}
-
-let tvNavUsed = false;
-
-function imgTag(url, alt, cls = "", eager = false) {
-  if (!url) return "";
-  const direct = esc(url);
-  const apiBase = String(window.__BANDIT_API_BASE__ || "").replace(/\/+$/, "");
-  const proxied = esc(`${apiBase}/api/img?u=${encodeURIComponent(url)}`);
-  const loading = eager ? `loading="eager" fetchpriority="high"` : `loading="lazy"`;
-  return `<img class="${cls}" ${loading} src="${direct}" alt="${esc(alt || "")}"
-    onerror="this.onerror=null;this.src='${proxied}'" />`;
-}
-
-function posterHtml(movie) {
-  if (movie.poster_url) return imgTag(movie.poster_url, movie.name, "");
-  return `<div class="ph">${esc((movie.name || "?").slice(0, 1).toUpperCase())}</div>`;
-}
-
-function progressFor(movie) {
-  const all = getProgress();
-  const hit = Object.values(all).find((p) => p.type === movie.type && String(p.id) === String(movie.id));
-  if (!hit || !hit.duration) return 0;
-  return Math.min(100, (hit.time / hit.duration) * 100);
-}
-
-function card(movie) {
-  const pct = progressFor(movie);
-  return `<a class="card" href="#/title/${esc(movie.slug || `${movie.type}-${movie.id}`)}" title="${esc(movie.name)}">
-    <div class="card-poster">
-      ${posterHtml(movie)}
-      ${movie.year ? `<span class="card-badge">${esc(movie.year)}</span>` : ""}
-      ${pct > 2 ? `<span class="card-progress"><i style="width:${pct}%"></i></span>` : ""}
-    </div>
-    <span class="card-meta">
-      <span class="card-name">${esc(movie.name)}</span>
-      ${movie.rating ? `<span class="card-rate">★ ${esc(movie.rating)}</span>` : ""}
-    </span>
-  </a>`;
-}
-
-function browseTypeFor(section) {
-  const s = section.toLowerCase();
-  if (s.includes("series") || s.includes("tv")) return "tv";
-  if (s.includes("anime")) return "anime";
-  return "movie";
-}
-
-function rowHtml(row) {
-  if (!row.movies?.length) return "";
-  const more = row.more || `#/browse/${browseTypeFor(row.section)}`;
-  return `<section class="row">
-    <div class="row-head">
-      <h2 class="row-title">${esc(row.section)}</h2>
-      <a class="row-more" href="${more}">See all →</a>
-    </div>
-    <div class="row-strip">${row.movies.slice(0, 24).map(card).join("")}</div>
-  </section>`;
-}
-
-function skeletons(n = 8) {
-  return `<div class="sk-row">${Array.from({ length: n }, () => `<div class="skeleton"></div>`).join("")}</div>`;
-}
-
-let siteToastTimer;
-function notify(msg) {
-  let el = $("#siteToast");
-  if (!el) {
-    el = document.createElement("div");
-    el.id = "siteToast";
-    el.className = "toast";
-    document.body.appendChild(el);
-  }
-  el.textContent = msg;
-  el.style.display = "block";
-  clearTimeout(siteToastTimer);
-  siteToastTimer = setTimeout(() => (el.style.display = "none"), 2800);
-}
-
-function wireListButtons(root = document) {
-  root.querySelectorAll("[data-mylist]").forEach((btn) => {
-    btn.addEventListener("click", (e) => {
-      e.preventDefault();
-      const d = btn.dataset;
-      const on = toggleList({
-        type: d.type,
-        id: d.id,
-        slug: d.slug,
-        name: d.name,
-        poster_url: d.poster || null,
-        year: d.year || null,
-        rating: d.rating || null,
-      });
-      btn.classList.toggle("on", on);
-      btn.textContent = on ? "✓ In My List" : "+ My List";
-    });
-  });
-}
-
-function setActiveNav(name) {
-  document.querySelectorAll("#nav a, #side a[data-nav]").forEach((a) => a.classList.toggle("on", a.dataset.nav === name));
-  document.querySelectorAll("#side a[data-side]").forEach((a) => a.classList.toggle("on", a.dataset.side === name));
-}
-
-/* ────────────────────────── display mode: standard / TV ────────────────────────── */
-
-const LS_DISPLAY = "bandit:display";
-const deviceBtns = [...document.querySelectorAll("#deviceSwitch .dev-btn")];
-const isSmartTvUa = () =>
-  /SMART-TV|SmartTV|Tizen|Web0S|WebOS|AppleTV|CrKey|HbbTV|Android TV|BRAVIA/i.test(navigator.userAgent || "");
-
-function setDisplayMode(mode, { persist = true, focus = true } = {}) {
-  const tv = mode === "tv";
-  document.body.classList.toggle("tv", tv);
-  if (!tv) closeTvSearch(false);
-  deviceBtns.forEach((b) => {
-    const on = b.dataset.mode === (tv ? "tv" : "pc");
-    b.classList.toggle("on", on);
-    b.setAttribute("aria-pressed", on ? "true" : "false");
-  });
-  if (persist) LS.write(LS_DISPLAY, tv ? "tv" : "pc");
-  if (tv && focus && !P.open) {
-    const target =
-      document.querySelector("#view .hero .btn-primary") ||
-      document.querySelector("#view .d-actions .btn-primary") ||
-      document.querySelector("#view .hero .card, #view .card") ||
-      document.querySelector("#side a.on") ||
-      document.querySelector("#side a");
-    if (target) focusEl(target);
+function slide(i) {
+  heroI = i;
+  const h = $("#hero");
+  if (!h) return;
+  const old = [...h.querySelectorAll(".bg")].pop();
+  h.innerHTML = heroHTML();
+  if (old) {
+    old.style.animation = "none";
+    h.prepend(old);
+    setTimeout(() => old.remove(), 900);
   }
 }
-
-function surpriseMe() {
-  getHome()
-    .then((home) => {
-      const pool = [];
-      (home.sections || []).forEach((s) => (s.movies || []).forEach((m) => m?.slug && pool.push(m)));
-      (home.hero || []).forEach((m) => m?.slug && pool.push(m));
-      const uniq = [...new Map(pool.map((m) => [m.slug, m])).values()];
-      if (!uniq.length) throw new Error("empty");
-      const pick = uniq[Math.floor(Math.random() * uniq.length)];
-      location.hash = `#/title/${pick.slug}`;
-    })
-    .catch(() => {
-      location.hash = "#/browse/movie";
-    });
+function startHero() {
+  clearInterval(heroT);
+  heroT = setInterval(() => {
+    if (!$("#player.on") && !$("#drawer.on") && !dlg.open) slide((heroI + 1) % heroList.length);
+  }, 8000);
 }
 
-function remoteAct(act) {
-  if (P.open) {
-    if (act === "OK" && ctxOpen()) {
-      const a = document.activeElement;
-      if (a && P.ctxCard.contains(a)) a.click();
-      return;
-    }
-    const keyMap = { U: "ArrowUp", D: "ArrowDown", L: "ArrowLeft", R: "ArrowRight", BK: "Escape" };
-    let key = keyMap[act];
-    if (act === "OK") {
-      const a = document.activeElement;
-      const inUi = a && a !== P.el && P.ui.contains(a);
-      const openPop = POPS.map(popEl).find((el) => el.classList.contains("on"));
-      key = P.empty.classList.contains("on") || openPop || inUi || document.body.classList.contains("tv") ? "Enter" : " ";
-    }
-    if (!key) return;
-    document.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true }));
-    return;
-  }
-  if (act === "U" || act === "D" || act === "L" || act === "R") {
-    spatialMove({ U: "ArrowUp", D: "ArrowDown", L: "ArrowLeft", R: "ArrowRight" }[act], tvSearchOpen ? tvSearchEl : document);
-    tvNavUsed = true;
-  } else if (act === "OK") {
-    const el = document.activeElement;
-    if (el && el !== document.body && typeof el.click === "function") el.click();
-  } else if (act === "BK") {
-    if (tvSearchOpen) closeTvSearch();
-    else if (location.hash && location.hash !== "#/" && location.hash !== "#") history.back();
-  }
-}
-
-/* ────────────────────────── TV search overlay (remote + on-screen keyboard) ────────────────────────── */
-
-const tvSearchEl = $("#tvSearch");
-const tvSearchInput = $("#tvSearchInput");
-const tvKbEl = $("#tvKb");
-const tvResultsEl = $("#tvResults");
-const TV_KB_ROWS = [
-  ["1", "2", "3", "4", "5", "6", "7", "8", "9", "0"],
-  ["Q", "W", "E", "R", "T", "Y", "U", "I", "O", "P"],
-  ["A", "S", "D", "F", "G", "H", "J", "K", "L", "⌫"],
-  ["Z", "X", "C", "V", "B", "N", "M", "Space", "Clear", "Go"],
-];
-let tvSearchOpen = false;
-let tvSearchTimer = 0;
-let tvSearchSeq = 0;
-
-function buildTvKeyboard() {
-  if (!tvKbEl || tvKbEl.childElementCount) return;
-  tvKbEl.innerHTML = TV_KB_ROWS.map(
-    (row) => `<div class="tvs-kb-row">${row
-      .map((k) => {
-        const special = k.length > 1;
-        return `<button type="button" class="tvs-key${special ? " wide" : ""}" data-key="${esc(k)}" aria-label="${k === "⌫" ? "Backspace" : esc(k)}">${esc(k)}</button>`;
+async function home(t) {
+  const trending = await list("/trending/all/week");
+  if (t !== token) return;
+  heroList = trending.filter((x) => x.backdrop).slice(0, 6);
+  heroI = 0;
+  const p = me();
+  const cont = Object.values(p.progress)
+    .sort((a, b) => b.at - a.at)
+    .map((v) =>
+      card(v.item, {
+        wide: true,
+        extra: `<div class="bar"><i style="width:${(v.pos / v.dur) * 100}%"></i></div><p>${esc(v.item.title)}${v.label ? " · " + v.label : ""}</p>`,
       })
-      .join("")}</div>`
-  ).join("");
-  tvKbEl.addEventListener("click", (e) => {
-    const btn = e.target.closest(".tvs-key");
-    if (!btn) return;
-    pressTvKey(btn.dataset.key);
+    )
+    .join("");
+  app.innerHTML =
+    `<div class="hero" id="hero">${heroList.length ? heroHTML() : ""}</div>` +
+    row("Welcome to Banoit", cards(trending.slice(6))) +
+    row("Continue Watching", cont) +
+    `<div id="rows"><div class="skel"></div></div>`;
+  if (heroList.length) {
+    startHero();
+    heroList.forEach((x, i) =>
+      logoPath(x)
+        .then((l) => {
+          x.logo = l;
+          if (l && t === token && i === heroI) slide(i);
+        })
+        .catch(() => {})
+    );
+  }
+  const jobs = [
+    ["Top 10 Today", list("/trending/all/day"), "top"],
+    ["Popular Series", list("/tv/popular", {}, "tv"), "", "hub/series"],
+    ["Popular Movies", list("/movie/popular", {}, "movie"), "", "hub/movies"],
+    p.seen[0] ? ["Because you viewed " + esc(p.seen[0].title), list(`/${p.seen[0].type}/${p.seen[0].id}/recommendations`, {}, p.seen[0].type)] : null,
+    ["HUBS"],
+    ["Anime", both(HUBS.anime.type, HUBS.anime.f), "", "hub/anime"],
+    ["Recently Viewed", Promise.resolve(p.seen)],
+    ["Now in Theaters", list("/movie/now_playing", {}, "movie")],
+    ["Top Rated Series", list("/tv/top_rated", {}, "tv")],
+    ["K-Drama", discover("tv", HUBS.kdrama.f), "", "hub/kdrama"],
+    ["All Out Action", discover("movie", { genres: ["Action"] }), "", "genre/Action"],
+    ["Laugh It Up", both(["movie", "tv"], { genres: ["Comedy"] }), "", "genre/Comedy"],
+    ["Watch as a Family", both(["movie", "tv"], HUBS.family.f), "", "hub/family"],
+    ["Award-Worthy Movies", list("/movie/top_rated", {}, "movie")],
+  ].filter(Boolean);
+  const results = await Promise.allSettled(jobs.map((j) => j[1]));
+  if (t !== token) return;
+  $("#rows").innerHTML =
+    jobs
+      .map(([title, , cls, more], i) => {
+        if (title === "HUBS") return hubRow();
+        const l = results[i].value;
+        if (!l?.length) return "";
+        if (cls === "top")
+          return row(
+            title,
+            l
+              .slice(0, 10)
+              .map((x, n) => `<button class="card" data-go="title/${x.type}/${x.id}" aria-label="Number ${n + 1}: ${esc(x.title)}"><b>${n + 1}</b>${img(x.poster, "w342", x.title)}</button>`)
+              .join(""),
+            "top"
+          );
+        return row(title, cards(l), "", more);
+      })
+      .join("") + genreRow();
+}
+
+let tab = "",
+  season = 1,
+  current = null;
+async function detail(t, type, id) {
+  if (type !== "movie" && type !== "tv") {
+    app.innerHTML = message("Title not found");
+    return;
+  }
+  const same = current && current.key === type + ":" + id;
+  const d = await tmdb(`/${type}/${id}`, {
+    append_to_response: `videos,images,recommendations,similar,${type === "tv" ? "aggregate_credits,content_ratings" : "credits,release_dates"}`,
+    include_image_language: "en,null",
+  });
+  if (t !== token) return;
+  const x = item(d, type);
+  x.logo = await logoPath(x, d.images || {});
+  x.age =
+    type === "tv"
+      ? d.content_ratings?.results.find((r) => r.iso_3166_1 === "US")?.rating
+      : d.release_dates?.results.find((r) => r.iso_3166_1 === "US")?.release_dates.find((r) => r.certification)?.certification;
+  x.length = type === "tv" ? (d.number_of_seasons ? d.number_of_seasons + (d.number_of_seasons > 1 ? " Seasons" : " Season") : "") : hm(d.runtime);
+  x.d = d;
+  x.seasons = (d.seasons || []).filter((s) => s.season_number > 0 && s.episode_count);
+  x.videos = (d.videos?.results || []).filter((v) => v.site === "YouTube").sort((a, b) => (b.type === "Trailer") - (a.type === "Trailer") || b.official - a.official);
+  current = x;
+  if (!same) {
+    tab = "";
+    const p = me().progress[x.key];
+    season = p?.season || x.seasons[0]?.season_number || 1;
+    seen(x);
+  }
+  if (t !== token) return;
+  drawDetail(t);
+}
+function drawDetail(t) {
+  const x = current,
+    d = x.d,
+    tv = x.type === "tv",
+    p = me().progress[x.key],
+    inList = me().list.some((y) => y.key === x.key),
+    like = me().likes[x.key];
+  const tabs = [...(tv && x.seasons.length ? ["Episodes"] : []), "You May Also Like", ...(d.belongs_to_collection ? ["Collection"] : []), "Cast", "Extras", "Details"];
+  if (!tabs.includes(tab)) tab = tabs[0];
+  const playText = p ? `▶ <span>Resume${p.label ? " " + p.label : ""}<i style="width:${Math.max(4, (p.pos / p.dur) * 100)}%"></i></span>` : `▶ <span>${tv ? "Watch S1 E1" : "Watch Now"}</span>`;
+  app.innerHTML = `<div class="dhero">${x.backdrop ? `<img class="bg" alt="" src="${IMG}w1280${x.backdrop}">` : ""}<div class="hi" style="bottom:8px">${titleArt(x, x.logo, "h1")}${meta(x)}</div></div>
+  <div class="pad"><div class="btns two"><button class="btn p" data-play="${x.type}/${x.id}">${playText}</button>${p ? `<button class="btn" data-act="restart">↺ Restart</button>` : ""}</div>
+  <div class="acts"><button data-act="list" class="${inList ? "on" : ""}"><b>${inList ? "✓" : "+"}</b>My List</button><button data-act="like" class="${like ? "on" : ""}"><b>♥</b>${like ? "Liked" : "Rate"}</button><button data-act="trailer"><b>▷</b>Trailer</button><button data-act="link"><b>➰</b>My video</button></div>
+  ${d.tagline ? `<p><b>${esc(d.tagline)}</b></p>` : ""}<p class="desc">${esc(x.overview || "No description yet.")}</p><div class="meta" style="margin-top:8px">${(d.genres || []).map((g) => (genreName(g.id) ? `<button data-go="genre/${genreName(g.id)}">${esc(g.name)}</button>` : `<span>${esc(g.name)}</span>`)).join("")}</div></div>
+  <div class="tabs">${tabs.map((n) => `<button data-tab="${n}" class="${n === tab ? "on" : ""}">${n}</button>`).join("")}</div><div id="tabBody"></div>`;
+  drawTab(t).catch(() => {
+    const b = $("#tabBody");
+    if (b && t === token) b.innerHTML = '<p class="note">Could not load this section.</p>';
   });
 }
-
-function pressTvKey(k) {
-  if (!tvSearchInput) return;
-  const cur = tvSearchInput.value;
-  if (k === "⌫") tvSearchInput.value = cur.slice(0, -1);
-  else if (k === "Space") tvSearchInput.value = `${cur} `;
-  else if (k === "Clear") tvSearchInput.value = "";
-  else if (k === "Go") {
-    runTvSearch(true);
-    return;
-  } else tvSearchInput.value = cur + k;
-  runTvSearch();
+async function drawTab(t) {
+  const x = current,
+    d = x.d,
+    body = $("#tabBody"),
+    want = tab;
+  const stale = () => t !== token || want !== tab || !body.isConnected;
+  if (want === "Episodes") {
+    const picked = season,
+      s = await tmdb(`/tv/${x.id}/season/${picked}`);
+    if (stale() || picked !== season) return;
+    const p = me().progress[x.key];
+    body.innerHTML = `<div class="pad" style="margin-bottom:14px"><select id="season" aria-label="Season">${x.seasons.map((n) => `<option value="${n.season_number}" ${n.season_number === season ? "selected" : ""}>${esc(n.name)}</option>`).join("")}</select></div><div class="eps">${(s.episodes || []).map((e) => `<button class="ep" data-play="tv/${x.id}" data-s="${picked}" data-e="${e.episode_number}">${img(e.still_path, "w300", e.name)}${p && p.season === picked && p.episode === e.episode_number ? `<div class="bar"><i style="width:${(p.pos / p.dur) * 100}%"></i></div>` : ""}<div><b>${e.episode_number}. ${esc(e.name)}</b></div><div class="meta">${e.runtime ? `<span>${hm(e.runtime)}</span>` : ""}<span>${esc((e.air_date || "").slice(0, 4))}</span></div><p>${esc(e.overview || "")}</p></button>`).join("")}</div>`;
+  } else if (want === "You May Also Like") {
+    const l = uniq([...items(d.recommendations || {}, x.type), ...items(d.similar || {}, x.type)]).slice(0, 24);
+    body.innerHTML = l.length ? grid(l) : '<p class="note">Nothing to suggest yet.</p>';
+  } else if (want === "Collection") {
+    const c = await tmdb("/collection/" + d.belongs_to_collection.id);
+    if (stale()) return;
+    body.innerHTML = grid(items({ results: c.parts }, "movie").sort((a, b) => a.year - b.year));
+  } else if (want === "Cast") {
+    const cast = ((x.type === "tv" ? d.aggregate_credits : d.credits)?.cast || []).slice(0, 24);
+    body.innerHTML = !cast.length
+      ? '<p class="note">No cast listed yet.</p>'
+      : `<div class="grid">${cast.map((c) => `<button class="card" data-go="person/${c.id}">${img(c.profile_path, "w342", c.name)}<p>${esc(c.name)}</p><span class="s">${esc(c.character || c.roles?.[0]?.character || "")}</span></button>`).join("")}</div>`;
+  } else if (want === "Extras") {
+    body.innerHTML = x.videos.length
+      ? `<div class="eps">${x.videos.slice(0, 12).map((v) => `<button class="ep" data-yt="${esc(v.key)}"><img loading="lazy" alt="" src="https://i.ytimg.com/vi/${encodeURIComponent(v.key)}/mqdefault.jpg"><b>${esc(v.name)}</b><p>${esc(v.type)}</p></button>`).join("")}</div>`
+      : '<p class="note">No videos yet.</p>';
+  } else {
+    const info = [
+      ["Released", d.release_date || d.first_air_date],
+      ["Status", d.status],
+      ["Studios", (d.production_companies || []).map((c) => c.name).join(", ")],
+      ["Language", (d.spoken_languages || []).map((l) => l.english_name).join(", ")],
+      ["Created by", (d.created_by || []).map((c) => c.name).join(", ")],
+      ["Director", (d.credits?.crew || []).filter((c) => c.job === "Director").map((c) => c.name).join(", ")],
+    ];
+    body.innerHTML = `<div class="pad">${info.filter((i) => i[1]).map(([k, v]) => `<p style="margin-bottom:8px"><b>${k}</b><br><span class="meta">${esc(v)}</span></p>`).join("")}</div>`;
+  }
 }
 
-function renderTvResults(list, q) {
-  if (!tvResultsEl) return;
-  if (!q) {
-    tvResultsEl.innerHTML = `<p class="tvs-hint">Use the keyboard or your remote's typing pad to find a title.</p>`;
+/* ========== brand channels ========== */
+const day = (n) => new Date(Date.now() + n * 864e5).toISOString().slice(0, 10);
+const oldest = (a, b) => (a.date || "9999").localeCompare(b.date || "9999");
+async function pages(path, params, type, max = 10) {
+  const first = await tmdb(path, { ...params, page: 1 });
+  const rest = await Promise.all(
+    Array.from({ length: Math.max(0, Math.min(first.total_pages || 1, max) - 1) }, (_, i) => tmdb(path, { ...params, page: i + 2 }).catch(() => ({ results: [] })))
+  );
+  return uniq([first, ...rest].flatMap((d) => items(d, type)));
+}
+const collection = (id) => tmdb("/collection/" + id).then((d) => items({ results: d.parts }, "movie").sort(oldest));
+function brandSections(k, h) {
+  const c = h.companies;
+  const films = () =>
+    pages("/discover/movie", { with_companies: c, without_genres: 99, "with_runtime.gte": 60, "primary_release_date.lte": day(0), sort_by: "primary_release_date.desc", include_adult: false }, "movie");
+  const soon = () => list("/discover/movie", { with_companies: c, without_genres: 99, "primary_release_date.gte": day(1), sort_by: "primary_release_date.asc" }, "movie");
+  const shows = () => pages("/discover/tv", { with_companies: c, without_genres: 99, sort_by: "popularity.desc" }, "tv", 3);
+  if (k === "marvel") return [["The Avengers", collection(h.avengers), "row"], ["Coming Soon", soon(), "row"], ["All Marvel Movies", films(), "grid"], ["Marvel Series", shows(), "row"]];
+  if (k === "dc") return [["Coming Soon", soon(), "row"], ["All DC Movies", films(), "grid"], ["DC Series", shows(), "row"]];
+  return [
+    ["Harry Potter Films", collection(1241), "grid"],
+    ["Fantastic Beasts", collection(435259), "row"],
+    ["Series", list("/search/tv", { query: "Harry Potter" }, "tv").then((l) => l.filter((x) => /harry potter/i.test(x.title) && !x.genres.some((g) => g === 99 || g === 10764))), "row"],
+  ];
+}
+async function brandPage(t, k) {
+  const h = HUBS[k];
+  const head = `<div class="brandhead ${k} ${h.banners.length > 1 ? "two" : ""}">${h.banners.map((b, i) => `<img class="bg s${i}" alt="" src="${b}">`).join("")}<h1><img src="${h.head}" alt="${h.name}"></h1></div>`;
+  app.innerHTML = head + '<div class="skel"></div>';
+  if (h.network) {
+    const load = (page) => tmdb("/discover/tv", { with_networks: h.network, sort_by: "popularity.desc", page });
+    const first = await load(1);
+    if (t !== token) return;
+    const l = items(first, "tv"),
+      have = new Set(l.map((x) => x.key));
+    let page = 1,
+      busy = false;
+    app.innerHTML = head + `<h2 style="margin-top:20px">Cartoon Network Shows</h2>${grid(l)}${first.total_pages > 1 ? '<div class="btns" style="justify-content:center"><button class="btn" data-act="more">Load more</button></div>' : ""}`;
+    more = async () => {
+      if (busy) return;
+      busy = true;
+      try {
+        const d = await load(page + 1);
+        page++;
+        const next = items(d, "tv").filter((x) => !have.has(x.key));
+        next.forEach((x) => have.add(x.key));
+        if (t === token) {
+          $("#app .grid").insertAdjacentHTML("beforeend", cards(next));
+          if (page >= d.total_pages) $('[data-act="more"]').remove();
+        }
+      } catch (e) {
+        toast("Could not load more");
+      }
+      busy = false;
+    };
     return;
   }
-  if (!list.length) {
-    tvResultsEl.innerHTML = `<p class="tvs-hint">Nothing matched “${esc(q)}”. Try another title.</p>`;
+  const sec = brandSections(k, h),
+    res = await Promise.allSettled(sec.map((x) => x[1]));
+  if (t !== token) return;
+  if (res.every((r) => r.status === "rejected")) throw res[0].reason;
+  app.innerHTML =
+    head +
+    sec
+      .map(([name, , kind], i) => {
+        if (res[i].status === "rejected") return `<p class="note">${name} could not load.</p>`;
+        const l = res[i].value;
+        if (!l.length) return "";
+        return kind === "row" ? row(name, cards(l)) : `<section><h2>${name} · ${l.length}</h2>${grid(l)}</section>`;
+      })
+      .join("");
+}
+
+let hubTab = "f";
+async function hub(t, k) {
+  if (HUBS[k]?.brand) return brandPage(t, k);
+  const h = HUBS[k] || HUBS.movies,
+    f = h.f || {};
+  const [pop, top, recent] = await Promise.all([both(h.type, f), both(h.type, { ...f, sort: "score" }), both(h.type, { ...f, sort: "year" })]);
+  if (t !== token) return;
+  const star = pop.find((x) => x.backdrop);
+  let body;
+  if (hubTab === "a") body = grid(uniq([...pop, ...top]).sort((a, b) => a.title.localeCompare(b.title)));
+  else
+    body =
+      row(h.name + " For You", cards(pop)) +
+      row("Top Rated", cards(top)) +
+      (star ? `<div class="feature"><img alt="" src="${IMG}w1280${star.backdrop}"><div><h3 class="tl" style="font-size:clamp(24px,6vw,48px)">${esc(star.title)}</h3><p>${esc(star.overview)}</p><div class="btns"><button class="btn p" data-go="title/${star.type}/${star.id}">▶ View</button></div></div></div>` : "") +
+      row("New Releases", cards(recent));
+  app.innerHTML = `<div class="brandhead">${star ? `<img class="bg" alt="" src="${IMG}w1280${star.backdrop}">` : ""}<h1 class="tl">${h.name}</h1></div><div class="chips"><button class="chip ${hubTab === "f" ? "on" : ""}" data-hubtab="f">Featured</button><button class="chip ${hubTab === "a" ? "on" : ""}" data-hubtab="a">A–Z</button></div>${body}${genreRow()}`;
+}
+
+/* infinite "load more" lists for genres */
+let more = null;
+async function genrePage(t, name) {
+  if (!G[name]) {
+    app.innerHTML = message("Genre not found");
     return;
   }
-  tvResultsEl.innerHTML = `<div class="grid">${list.map(card).join("")}</div>`;
+  const load = (page) => both(["movie", "tv"], { genres: [name], page });
+  const first = await load(1);
+  if (t !== token) return;
+  app.innerHTML = `<div class="page"><h2>${name}</h2>${grid(first)}<div class="btns" style="justify-content:center"><button class="btn" data-act="more">Load more</button></div></div>`;
+  let page = 1,
+    busy = false;
+  const have = new Set(first.map((x) => x.key));
+  more = async () => {
+    if (busy) return;
+    busy = true;
+    try {
+      const l = (await load(++page)).filter((x) => !have.has(x.key));
+      l.forEach((x) => have.add(x.key));
+      if (t === token) $(".grid").insertAdjacentHTML("beforeend", cards(l));
+    } catch (e) {
+      page--;
+      toast("Could not load more");
+    }
+    busy = false;
+  };
+}
+async function person(t, id) {
+  const d = await tmdb("/person/" + id, { append_to_response: "combined_credits" });
+  if (t !== token) return;
+  const l = uniq(items({ results: d.combined_credits?.cast || [] }).sort((a, b) => b.pop - a.pop)).slice(0, 60);
+  app.innerHTML = `<div class="page"><div class="pad" style="display:flex;gap:16px;align-items:center;margin-bottom:20px">${d.profile_path ? `<img alt="" src="${IMG}w185${d.profile_path}" style="width:90px;border-radius:12px">` : ""}<div><h1>${esc(d.name)}</h1><p class="meta">${esc(d.known_for_department || "")}</p></div></div>${grid(l)}</div>`;
+}
+function myList() {
+  const l = me().list;
+  app.innerHTML = `<div class="page"><h2>My List</h2>${l.length ? grid(l) : '<div class="empty">Your list is empty. Tap + on any title to save it.</div>'}</div>`;
 }
 
-function renderTvHint() {
-  renderTvResults([], "");
+/* ========== smart search ========== */
+const norm = (s) => String(s).toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/[^\p{L}\p{N}]+/gu, " ").trim();
+function dist(a, b) {
+  if (Math.abs(a.length - b.length) > 2) return 9;
+  const d = [...Array(a.length + 1)].map((_, i) => [i]);
+  for (let j = 1; j <= b.length; j++) d[0][j] = j;
+  for (let i = 1; i <= a.length; i++)
+    for (let j = 1; j <= b.length; j++) {
+      d[i][j] = Math.min(d[i - 1][j] + 1, d[i][j - 1] + 1, d[i - 1][j - 1] + (a[i - 1] !== b[j - 1]));
+      if (i > 1 && j > 1 && a[i - 1] === b[j - 2] && a[i - 2] === b[j - 1]) d[i][j] = Math.min(d[i][j], d[i - 2][j - 2] + 1);
+    }
+  return d[a.length][b.length];
 }
-
-async function runTvSearch(immediate = false) {
-  clearTimeout(tvSearchTimer);
-  const run = async () => {
-    const q = tvSearchInput.value.trim();
-    const seq = ++tvSearchSeq;
+const SYN = {
+  funny: "Comedy", comedy: "Comedy", comedies: "Comedy", scary: "Horror", horror: "Horror", animated: "Animation", animation: "Animation", cartoon: "Animation", cartoons: "Animation", scifi: "Sci-Fi", romantic: "Romance", romance: "Romance", kids: "Family", family: "Family", documentary: "Documentary", documentaries: "Documentary", action: "Action", thriller: "Thriller", crime: "Crime", drama: "Drama", dramas: "Drama", fantasy: "Fantasy", mystery: "Mystery", adventure: "Adventure", western: "Western", war: "War",
+};
+function parseQuery(q) {
+  const f = { genres: [], words: [], tags: [] };
+  let s = " " + norm(q.replace(/sci[\s-]?fi/gi, "scifi").replace(/k[\s-]drama/gi, "kdrama")) + " ",
+    m;
+  const take = (re, fn) => {
+    if ((m = s.match(re))) {
+      fn(m);
+      s = s.replace(m[0], " ");
+    }
+  };
+  take(/ (?:under|less than|below) (\d+) ?(h|hr|hrs|hour|hours|m|min|mins|minutes)? /, (m) => {
+    f.max = /^h/.test(m[2] || "") || (!m[2] && +m[1] < 5) ? m[1] * 60 : +m[1];
+    f.type = "movie";
+    f.tags.push("under " + f.max + " min");
+  });
+  take(/ (19|20)(\d)0s /, (m) => {
+    f.from = +(m[1] + m[2] + "0");
+    f.to = f.from + 9;
+    f.tags.push(f.from + "s");
+  });
+  take(/ (19\d\d|20\d\d) /, (m) => {
+    f.from = f.to = +m[1];
+    f.tags.push(m[1]);
+  });
+  take(/ (top rated|highest rated|best|top) /, () => {
+    f.sort = "score";
+    f.tags.push("top rated");
+  });
+  take(/ (newest|latest|new|recent) /, () => {
+    f.sort = "year";
+    f.tags.push("newest");
+  });
+  take(/ anime /, () => {
+    f.genres.push("Animation");
+    f.lang = "ja";
+    f.tags.push("anime");
+  });
+  take(/ kdrama /, () => {
+    f.genres.push("Drama");
+    f.lang = "ko";
+    f.type = "tv";
+    f.tags.push("K-drama");
+  });
+  take(/ korean /, () => {
+    f.lang = "ko";
+    f.tags.push("Korean");
+  });
+  for (const w of s.trim().split(" ").filter(Boolean)) {
+    if (/^(movie|movies|film|films)$/.test(w)) {
+      f.type = "movie";
+      f.tags.push("movies");
+    } else if (/^(series|shows|tv)$/.test(w)) {
+      f.type = "tv";
+      f.tags.push("series");
+    } else {
+      let g = SYN[w];
+      if (!g && w.length > 4) {
+        const n = Object.keys(SYN).find((k) => k.length > 4 && dist(w, k) <= 1);
+        if (n) g = SYN[n];
+      }
+      if (g) {
+        f.genres.push(g);
+        f.tags.push(g);
+      } else f.words.push(w);
+    }
+  }
+  return f;
+}
+function closeness(q, title) {
+  const t = norm(title);
+  if (t === q) return 100;
+  if (t.startsWith(q)) return 80;
+  if (t.includes(q)) return 60;
+  const words = t.split(" ");
+  let sum = 0;
+  for (const w of q.split(" ")) {
+    const lim = w.length > 6 ? 2 : w.length > 3 ? 1 : 0;
+    const best = Math.min(...words.map((v) => (v.startsWith(w) ? 0 : dist(w, v))));
+    if (best > lim) return 0;
+    sum += best;
+  }
+  return 40 - sum * 5;
+}
+async function findTitles(q, S) {
+  const f = parseQuery(q),
+    out = { list: [], people: [], tags: f.tags, note: "" };
+  const type = S.type || f.type,
+    genres = [...new Set([...f.genres, ...(S.genre ? [S.genre] : [])])],
+    sort = S.sort || f.sort;
+  const fits = (x) => (!type || x.type === type) && (!S.genre || x.genres.some((i) => G[S.genre].includes(i)));
+  const browse = () => both(type ? [type] : ["movie", "tv"], { ...f, genres, sort });
+  const nq = norm(q);
+  if (!nq) {
+    out.list = genres.length || sort || type ? await browse() : await list("/trending/all/week");
+    return out;
+  }
+  const multi = async (s, page = 1) => tmdb("/search/multi", { query: s, include_adult: false, page });
+  if (!f.words.length && f.tags.length) {
+    const [found, direct] = await Promise.all([browse(), multi(q)]);
+    const exact = items(direct).filter((x) => norm(x.title) === nq && fits(x));
+    out.list = uniq([...exact, ...found]);
+    return out;
+  }
+  const raw = await multi(q);
+  let hits = items(raw),
+    people = (raw.results || []).filter((r) => r.media_type === "person");
+  if (!hits.length && !people.length && f.tags.length) {
+    const r = await multi(f.words.filter((w) => !/^(with|by|starring|featuring|me|some)$/.test(w)).join(" "));
+    hits = items(r).filter((x) => (!f.from || (x.year >= f.from && x.year <= f.to)) && genres.every((g) => x.genres.some((i) => G[g].includes(i))));
+    people = (r.results || []).filter((r) => r.media_type === "person");
+  }
+  if (!hits.length && !people.length) {
+    const longest = nq.split(" ").sort((a, b) => b.length - a.length)[0];
+    const stem = longest.slice(0, Math.max(3, Math.ceil(longest.length * 0.55)));
+    const pgs = await Promise.all([multi(stem), multi(stem, 2), ...nq.split(" ").filter((w) => w.length > 3 && w !== stem).slice(0, 2).map((w) => multi(w))]);
+    pgs.forEach((d) => items(d));
+    hits = [...known.values()].map((x) => [x, closeness(nq, x.title)]).filter((a) => a[1] > 0).sort((a, b) => b[1] - a[1] || b[0].pop - a[0].pop).map((a) => a[0]);
+    if (hits.length) out.note = `Showing close matches for “${q}”`;
+  }
+  out.people = people.slice(0, 8);
+  if (!hits.length && people[0]) {
+    hits = items({ results: people[0].known_for || [] });
+    out.note = "Known for " + people[0].name;
+  }
+  out.list = uniq(hits).filter(fits);
+  if (sort === "year") out.list.sort((a, b) => b.year - a.year);
+  if (sort === "score") out.list.sort((a, b) => b.vote - a.vote);
+  if (sort === "az") out.list.sort((a, b) => a.title.localeCompare(b.title));
+  return out;
+}
+let S = { q: "", type: "", genre: "", sort: "" },
+  searchNo = 0,
+  typeT;
+const freshS = (q) => ({ q: q || "", type: "", genre: "", sort: "" });
+function searchPage() {
+  const voice = window.SpeechRecognition || window.webkitSpeechRecognition;
+  app.innerHTML = `<div class="page search"><div class="sbox">${icon("search")}<input id="q" type="text" inputmode="search" enterkeyhint="search" autocomplete="off" placeholder="Search movies, series, people" value="${esc(S.q)}" aria-label="Search"><button class="ib" data-act="clearSearch" id="qx" aria-label="Clear">✕</button>${voice ? `<button class="ib" data-act="voice" aria-label="Voice search">${icon("mic")}</button>` : ""}</div>
+  <div class="seg" id="seg">${[["", "All"], ["movie", "Movies"], ["tv", "Series"]].map(([v, n]) => `<button class="${S.type === v ? "on" : ""}" data-type="${v}">${n}</button>`).join("")}</div>
+  <div id="res" aria-live="polite"></div></div>`;
+  results();
+}
+const ghost = () => `<div class="grid">${'<div class="ghost"></div>'.repeat(9)}</div>`;
+async function results() {
+  const el = $("#res");
+  if (!el) return;
+  const n = ++searchNo,
+    q = S.q.trim();
+  $("#seg").hidden = !q;
+  $("#qx").hidden = !q;
+  if (el.querySelector(".grid .card") && el.dataset.mode === (q ? "q" : "home")) el.classList.add("busy");
+  else el.innerHTML = ghost();
+  try {
+    const r = await findTitles(q, q ? S : freshS());
+    if (n !== searchNo || !el.isConnected) return;
+    el.classList.remove("busy");
+    el.dataset.mode = q ? "q" : "home";
     if (!q) {
-      renderTvHint();
+      const rec = me().recent;
+      el.innerHTML =
+        (rec.length
+          ? `<div class="shead"><h2>Recent</h2><button data-act="clearRecent">Clear</button></div><div class="recent">${rec.map((t) => `<button data-q="${esc(t)}">${icon("search")}<span>${esc(t)}</span></button>`).join("")}</div>`
+          : "") +
+        row("Categories", GENRES.map(tile).join("")) +
+        `<h2>Trending now</h2>${grid(r.list)}`;
       return;
     }
-    try {
-      const data = await api(`/tmdb/search?q=${encodeURIComponent(q)}`);
-      if (seq !== tvSearchSeq || !tvSearchOpen) return;
-      renderTvResults(data.movies || [], q);
-      if (immediate) {
-        const first = tvResultsEl.querySelector(".card");
-        if (first) focusEl(first);
-      }
-    } catch (err) {
-      if (seq !== tvSearchSeq || !tvSearchOpen) return;
-      tvResultsEl.innerHTML = `<p class="tvs-hint">Search failed: ${esc(err.message || "try again")}</p>`;
+    el.innerHTML =
+      `<p class="note">${esc(r.note || r.list.length + (r.list.length === 1 ? " result" : " results"))}${r.tags.length ? " · " + r.tags.map((t) => `<span class="badge t">${esc(t)}</span>`).join(" ") : ""}</p>` +
+      (r.people.length
+        ? `<div class="row people-row">${r.people.map((p) => `<button data-go="person/${p.id}">${p.profile_path ? `<img alt="" src="${IMG}w185${p.profile_path}">` : `<i>${esc(p.name[0])}</i>`}<span>${esc(p.name)}</span></button>`).join("")}</div>`
+        : "") +
+      (r.list.length ? grid(r.list) : `<div class="empty"><p>No results for “${esc(q)}”.</p><p>Check the spelling or try fewer words.</p></div>`);
+  } catch (e) {
+    if (n === searchNo && el.isConnected) {
+      el.classList.remove("busy");
+      el.innerHTML = `<div class="empty">Search could not reach TMDB.<div class="btns" style="justify-content:center"><button class="btn" data-act="retrySearch">Try again</button></div></div>`;
     }
-  };
-  if (immediate) return run();
-  tvSearchTimer = setTimeout(run, 320);
-}
-
-function openTvSearch(prefill) {
-  if (!tvSearchEl) return;
-  buildTvKeyboard();
-  tvSearchOpen = true;
-  tvSearchEl.classList.add("on");
-  tvSearchEl.setAttribute("aria-hidden", "false");
-  if (typeof prefill === "string") tvSearchInput.value = prefill;
-  else tvSearchInput.value = "";
-  tvSearchSeq++;
-  renderTvHint();
-  tvSearchInput.focus({ preventScroll: true });
-  if (tvSearchInput.value.trim()) runTvSearch();
-}
-
-function closeTvSearch(refocus = true) {
-  if (!tvSearchOpen) return;
-  tvSearchOpen = false;
-  clearTimeout(tvSearchTimer);
-  tvSearchSeq++;
-  tvSearchEl.classList.remove("on");
-  tvSearchEl.setAttribute("aria-hidden", "true");
-  if (refocus) {
-    const back = $("#sideSearch") || $("#side a");
-    if (back) focusEl(back);
   }
 }
 
-if (tvSearchEl) {
-  tvSearchInput.addEventListener("input", () => runTvSearch());
-  tvSearchInput.addEventListener("keydown", (e) => {
-    if (e.key === "Enter") {
-      e.preventDefault();
-      runTvSearch(true);
-    }
-  });
-  tvResultsEl.addEventListener("click", (e) => {
-    if (e.target.closest("a.card")) closeTvSearch(false);
-  });
-  $("#tvSearchClose")?.addEventListener("click", () => closeTvSearch());
-  tvSearchEl.addEventListener("keydown", (e) => {
-    if (!tvSearchOpen) return;
-    const onInput = e.target === tvSearchInput;
-    if (onInput && (e.key === "ArrowDown" || e.key === "ArrowRight")) {
-      const first = tvKbEl.querySelector(".tvs-key");
-      if (first) {
-        e.preventDefault();
-        e.stopPropagation();
-        focusEl(first);
-      }
-    } else if (onInput && e.key === "Escape") {
-      e.preventDefault();
-      e.stopPropagation();
-      closeTvSearch();
-    } else if (!onInput && e.key === "Backspace" && !e.ctrlKey && !e.metaKey && !e.altKey) {
-      e.preventDefault();
-      pressTvKey("⌫");
-    } else if (!onInput && e.key.length === 1 && !e.ctrlKey && !e.metaKey && !e.altKey) {
-      e.preventDefault();
-      pressTvKey(e.key === " " ? "Space" : e.key.toUpperCase());
-    }
-  });
-}
-
-function setupBanner(err) {
-  return `<div class="empty">
-    <b style="color:#fff;display:block;margin-bottom:8px;font-size:17px">TMDB isn't configured</b>
-    Add <code>TMDB_API_KEY</code> (v3 key) or <code>TMDB_ACCESS_TOKEN</code> (v4 bearer) to the project's
-    environment variables and redeploy. ${err?.message ? `<br><br><small>${esc(err.message)}</small>` : ""}
-  </div>`;
-}
-
-/* ────────────────────────── route: home ────────────────────────── */
-
-const HOME_ROWS = [
-  { title: "Popular movies", url: "/tmdb/browse?type=movie&sort=popularity" },
-  { title: "Popular series", url: "/tmdb/browse?type=tv&sort=popularity" },
-  { title: "Anime", url: "/tmdb/browse?type=anime&sort=popularity" },
-  { title: "Top rated movies", url: "/tmdb/browse?type=movie&sort=rating" },
-  { title: "Top rated series", url: "/tmdb/browse?type=tv&sort=rating" },
-  { title: "New releases", url: "/tmdb/browse?type=movie&sort=newest" },
-  { title: "New series", url: "/tmdb/browse?type=tv&sort=newest" },
-];
-
-async function renderHome() {
-  document.title = "Bandit — Movies & Series";
-  setActiveNav("home");
-  view.innerHTML = `<div class="hero"><div class="skeleton" style="position:absolute;inset:0;border-radius:0"></div></div>${skeletons()}${skeletons()}`;
-
-  const cont = Object.entries(getProgress())
-    .sort((a, b) => b[1].updated - a[1].updated)
-    .filter(([, p]) => p.time > 10 && (!p.duration || p.time < p.duration - 20))
-    .slice(0, 14);
-
-  let trending;
+/* ========== router ========== */
+let route = "home",
+  shown = "";
+function go(r) {
+  route = r;
   try {
-    trending = await api("/tmdb/trending");
-  } catch (err) {
-    view.innerHTML = err.status === 503 ? setupBanner(err) : `<div class="empty">Couldn't load the catalog: ${esc(err.message)}</div>`;
-    return;
+    if (location.hash !== "#" + r) location.hash = r;
+  } catch (e) {}
+  render();
+  scrollTo(0, 0);
+}
+async function render() {
+  const t = ++token;
+  clearInterval(heroT);
+  setMenu(false);
+  header();
+  if (route !== shown) {
+    shown = route;
+    app.classList.remove("in");
+    void app.offsetWidth;
+    app.classList.add("in");
   }
-
-  const pool = (trending.movies || []).filter((m) => m.backdrop_url || m.poster_url);
-  const hero = pool[Math.floor(Math.random() * pool.length)];
-  const heroLogo = hero ? await getLogo(hero.type, hero.id) : null;
-
-  let html = "";
-  if (hero) {
-    const resume = cont.find(([, p]) => p.type === hero.type && String(p.id) === String(hero.id));
-    const href = `#/watch/${hero.slug}?se=${hero.type === "tv" ? 1 : 0}&ep=${hero.type === "tv" ? 1 : 0}`;
-    const saved = inList(hero.type, hero.id);
-    html += `<section class="hero">
-      <div class="hero-bg">${imgTag(hero.backdrop_url || hero.poster_url, hero.name, "", true)}</div>
-      <div class="hero-body">
-        <span class="hero-badge">Bandit Original · ${hero.type === "tv" ? "Series" : "Film"}</span>
-        <div class="top tv-only"><b>TOP 10</b>#1 in ${hero.type === "tv" ? "TV Shows" : "Movies"} Today</div>
-        ${heroLogo ? logoTag(heroLogo, hero.name, "hero-logo") : `<h1 class="hero-title">${esc(hero.name)}</h1>`}
-        <div class="meta">
-          ${hero.rating ? `<b>★ ${esc(hero.rating)} match</b>` : `<b>HD</b>`}
-          ${hero.year ? `<span>${esc(hero.year)}</span>` : ""}
-          <i>${hero.type === "tv" ? "TV" : "PG"}</i>
-          <span>${hero.type === "tv" ? "Series" : "Movie"}</span>
-        </div>
-        ${hero.overview ? `<p class="hero-desc">${esc(hero.overview)}</p>` : ""}
-        <div class="hero-actions">
-          <a class="btn btn-primary" href="${href}">▶ ${resume ? "Resume" : "Play"}</a>
-          <a class="btn btn-ghost" href="#/title/${esc(hero.slug)}">More info</a>
-          <button class="btn btn-ghost ${saved ? "on" : ""}" data-mylist data-type="${esc(hero.type)}" data-id="${esc(hero.id)}" data-slug="${esc(hero.slug)}" data-name="${esc(hero.name)}" data-poster="${esc(hero.poster_url || "")}" data-year="${esc(hero.year || "")}" data-rating="${esc(hero.rating || "")}">${saved ? "✓ In My List" : "+ My List"}</button>
-        </div>
-      </div>
-      <span class="rbox tv-only">${hero.rating ? `★ ${esc(hero.rating)}` : hero.type === "tv" ? "TV" : "HD"}</span>
-    </section>`;
-  }
-
-  view.innerHTML =
-    html +
-    `<div id="rows">
-      ${cont.length ? `<section class="row">
-        <div class="row-head"><h2 class="row-title">Continue watching</h2></div>
-        <div class="row-strip">${cont
-          .map(([, p]) => {
-            const pct = p.duration ? Math.min(100, (p.time / p.duration) * 100) : 0;
-            return `<a class="card" href="#/watch/${p.type}-${p.id}?se=${p.se}&ep=${p.ep}" title="${esc(p.title || "")}">
-              <div class="card-poster">${p.poster ? imgTag(p.poster, p.title) : `<div class="ph">${esc((p.title || "?").slice(0, 1))}</div>`}
-              <span class="card-progress"><i style="width:${pct}%"></i></span></div>
-              <span class="card-meta"><span class="card-name">${esc(p.title || "")}</span></span>
-            </a>`;
-          })
-          .join("")}</div>
-      </section>` : ""}
-      ${rowHtml({ section: "Trending this week", movies: trending.movies || [], more: "#/browse/movie?sort=popularity" })}
-      ${HOME_ROWS.map(
-        (r, i) =>
-          `<section class="row" data-slot="${i}"><div class="row-head"><h2 class="row-title">${esc(r.title)}</h2></div>${skeletons(8)}</section>`
-      ).join("")}
-    </div>`;
-
-  wireListButtons(view);
-  const host = $("#rows");
-  HOME_ROWS.forEach(async (row, i) => {
-    const slot = host.querySelector(`[data-slot="${i}"]`);
-    try {
-      const data = await api(row.url);
-      if (!slot || !data.movies?.length) return slot?.remove();
-      slot.outerHTML = rowHtml({ section: row.title, movies: data.movies.slice(0, 24), more: `#/browse/${row.url.includes("type=anime") ? "anime" : row.url.includes("type=tv") ? "tv" : "movie"}` });
-    } catch {
-      slot?.remove();
+  const [page, a, b] = route.split("/");
+  let arg = a || "";
+  try {
+    arg = decodeURIComponent(arg);
+  } catch (e) {}
+  try {
+    if (page === "search") {
+      if (arg) S = freshS(arg);
+      searchPage();
+      return;
     }
-  });
-}
-
-/* ────────────────────────── route: browse ────────────────────────── */
-
-const BROWSE_META = {
-  movie: { title: "Movies", nav: "movies", tmdb: "movie" },
-  tv: { title: "Series", nav: "series", tmdb: "tv" },
-  anime: { title: "Anime", nav: "anime", tmdb: "tv" },
-};
-
-async function renderBrowse(type, params) {
-  const meta = BROWSE_META[type] || BROWSE_META.movie;
-  document.title = `${meta.title} — Bandit`;
-  setActiveNav(meta.nav);
-
-  const genre = params.get("genre") || "";
-  const sort = params.get("sort") || "popularity";
-
-  view.innerHTML = `<div class="page-head"><h1>${meta.title}</h1><p>Loading…</p></div>${skeletons(10)}`;
-  let genres = [];
-  try {
-    genres = (await getGenres(meta.tmdb)).genres;
-  } catch {}
-
-  const controls = `
-    <div class="filters">
-      <select class="select" id="genreSelect">
-        <option value="">All genres</option>
-        ${genres.map((g) => `<option value="${g.id}" ${String(g.id) === genre ? "selected" : ""}>${esc(g.name)}</option>`).join("")}
-      </select>
-      <select class="select" id="sortSelect">
-        <option value="popularity" ${sort === "popularity" ? "selected" : ""}>Most popular</option>
-        <option value="rating" ${sort === "rating" ? "selected" : ""}>Top rated</option>
-        <option value="newest" ${sort === "newest" ? "selected" : ""}>Newest</option>
-      </select>
-    </div>`;
-
-  let page = 1;
-  let totalPages = 1;
-
-  const load = async (target) => {
-    const q = new URLSearchParams({ type, page: String(target), sort });
-    if (genre) q.set("genre", genre);
-    const data = await api(`/tmdb/browse?${q}`);
-    totalPages = data.total_pages;
-    return data.movies;
-  };
-
-  const grid = document.createElement("div");
-  grid.className = "grid";
-
-  try {
-    const first = await load(1);
-    grid.innerHTML = first.map(card).join("");
-    view.innerHTML = `<div class="page-head"><h1>${meta.title}</h1><p>${first.length ? "Browse the full catalog" : "Nothing found"}</p>${controls}</div>`;
-    view.appendChild(grid);
-    const more = document.createElement("div");
-    more.className = "more-wrap";
-    more.innerHTML = `<button class="btn btn-ghost" id="loadMore">Load more</button>`;
-    view.appendChild(more);
-
-    $("#loadMore").addEventListener("click", async () => {
-      if (page >= totalPages) return;
-      const btn = $("#loadMore");
-      btn.textContent = "Loading…";
-      try {
-        page += 1;
-        const next = await load(page);
-        grid.insertAdjacentHTML("beforeend", next.map(card).join(""));
-        btn.textContent = page >= totalPages ? "That's everything" : "Load more";
-        btn.disabled = page >= totalPages;
-      } catch (err) {
-        btn.textContent = "Retry";
-        notify(err.message);
-      }
-    });
-    if (page >= totalPages) $("#loadMore").disabled = true;
-
-    $("#genreSelect").addEventListener("change", (e) => {
-      const g = e.target.value;
-      location.hash = `#/browse/${type}?${new URLSearchParams({ ...(g ? { genre: g } : {}), sort }).toString()}`;
-    });
-    $("#sortSelect").addEventListener("change", (e) => {
-      location.hash = `#/browse/${type}?${new URLSearchParams({ ...(genre ? { genre } : {}), sort: e.target.value }).toString()}`;
-    });
-  } catch (err) {
-    view.innerHTML = err.status === 503 ? setupBanner(err) : `<div class="empty">Couldn't load ${meta.title.toLowerCase()}: ${esc(err.message)}</div>`;
-  }
-}
-
-/* ────────────────────────── route: search ────────────────────────── */
-
-async function renderSearch(q) {
-  document.title = `Search: ${q} — Bandit`;
-  setActiveNav("search");
-  view.innerHTML = `<div class="page-head"><h1>Search</h1><p>Looking for “${esc(q)}”…</p></div>`;
-  try {
-    const data = await api(`/tmdb/search?q=${encodeURIComponent(q)}`);
-    view.innerHTML = `<div class="page-head"><h1>Results for “${esc(q)}”</h1><p>${data.count} title${data.count === 1 ? "" : "s"}</p></div>
-      <div class="grid">${data.movies.map(card).join("")}</div>`;
-    if (!data.count) view.insertAdjacentHTML("beforeend", `<div class="empty">Nothing matched that search.</div>`);
-  } catch (err) {
-    view.innerHTML = err.status === 503 ? setupBanner(err) : `<div class="empty">Search failed: ${esc(err.message)}</div>`;
-  }
-}
-
-/* ────────────────────────── route: title ────────────────────────── */
-
-async function renderTitle(slug) {
-  const [type, id] = splitSlug(slug);
-  if (!type || !id) {
-    location.hash = "#/";
-    return;
-  }
-  setActiveNav("");
-  view.innerHTML = `<div class="page-head"><p>Loading…</p></div>`;
-
-  let info;
-  try {
-    info = await getTitle(type, id);
-  } catch (err) {
-    view.innerHTML = err.status === 503 ? setupBanner(err) : `<div class="empty">${esc(err.message)}</div>`;
-    return;
-  }
-
-  document.title = `${info.name} — Bandit`;
-
-  const isSeries = type === "tv";
-  const progress = getProgress();
-  const resume = Object.values(progress)
-    .filter((p) => p.type === type && String(p.id) === String(id) && p.time > 10)
-    .sort((a, b) => b.updated - a.updated)[0];
-
-  const firstSeason = info.seasons?.find((s) => s.season > 0)?.season || 1;
-  const se = resume ? resume.se : isSeries ? firstSeason : 0;
-  const ep = resume ? resume.ep : isSeries ? 1 : 0;
-  const watchHref = `#/watch/${slug}?se=${se}&ep=${ep}`;
-  const saved = inList(type, id);
-  const embedSrc = isSeries ? `${location.origin}/tv/${id}/${se}/${ep}` : `${location.origin}/movie/${id}`;
-  const seasonCount = info.number_of_seasons || info.seasons.length;
-
-  view.innerHTML = `
-    <a class="back" href="#/">← Back</a>
-    <section class="dhero">
-      <div class="bg">${imgTag(info.backdrop_url || info.poster_url, "", "", true)}</div>
-      <div class="in">
-        <span class="tag">${isSeries ? "Series" : "Movie"}${info.genres?.length ? ` · ${esc(info.genres.slice(0, 2).join(" / "))}` : ""}</span>
-        <div class="top tv-only"><b>TOP 10</b>#1 in ${isSeries ? "TV Shows" : "Movies"} Today</div>
-        ${info.logo_url ? logoTag(info.logo_url, info.name, "d-logo") : `<h1>${esc(info.name)}</h1>`}
-        <div class="d-meta">
-          ${info.rating ? `<span class="rate">★ ${esc(info.rating)}</span>` : ""}
-          ${info.year ? `<span>${esc(info.year)}</span>` : ""}
-          <i>${isSeries ? "TV" : "Film"}</i>
-          ${!isSeries && info.runtime ? `<span>${fmtRuntime(info.runtime)}</span>` : ""}
-          ${isSeries ? `<span>${seasonCount} season${seasonCount === 1 ? "" : "s"}</span>` : ""}
-          ${info.genres?.slice(0, 3).map((g) => `<span>${esc(g)}</span>`).join("") || ""}
-        </div>
-        ${info.overview ? `<p class="d-desc">${esc(info.overview)}</p>` : ""}
-        <div class="d-actions">
-          <a class="btn btn-primary" href="${watchHref}" id="playBtn">▶ ${resume ? (isSeries ? `Resume S${se}E${ep}` : "Resume") : "Play"}</a>
-          <button class="btn btn-ghost ${saved ? "on" : ""}" data-mylist data-type="${esc(type)}" data-id="${esc(id)}" data-slug="${esc(slug)}" data-name="${esc(info.name)}" data-poster="${esc(info.poster_url || "")}" data-year="${esc(info.year || "")}" data-rating="${esc(info.rating || "")}">${saved ? "✓ In My List" : "+ My List"}</button>
-          <button class="btn btn-ghost" id="embedBtn" title="Copy iframe embed code">Embed</button>
-          ${info.trailer_url ? `<a class="btn btn-ghost" target="_blank" rel="noreferrer" href="${esc(info.trailer_url)}">Trailer</a>` : ""}
-          <span id="availChip">checking availability…</span>
-        </div>
-      </div>
-      <span class="rbox tv-only">${info.rating ? `★ ${esc(info.rating)}` : isSeries ? "TV" : "HD"}</span>
-    </section>
-    <div class="d-body">
-      <div>
-        ${info.tagline ? `<p style="color:var(--gold);font-weight:600;margin-bottom:8px">“${esc(info.tagline)}”</p>` : ""}
-        <p>${esc(info.overview || "No description available yet.")}</p>
-      </div>
-      <div class="d-side">
-        ${info.cast?.length ? `<div><b>Cast:</b> ${esc(info.cast.slice(0, 8).map((c) => c.name).join(", "))}</div>` : ""}
-        ${info.genres?.length ? `<div><b>Genre:</b> ${esc(info.genres.join(", "))}</div>` : ""}
-        ${info.year ? `<div><b>Released:</b> ${esc(info.year)}</div>` : ""}
-        ${info.status ? `<div><b>Status:</b> ${esc(info.status)}</div>` : ""}
-        ${isSeries ? `<div><b>Seasons:</b> ${seasonCount}${info.number_of_episodes ? ` · ${info.number_of_episodes} episodes` : ""}</div>` : info.runtime ? `<div><b>Runtime:</b> ${fmtRuntime(info.runtime)}</div>` : ""}
-      </div>
-    </div>
-    ${
-      isSeries
-        ? `<section class="seasons">
-            <div class="seasons-head">
-              <h2>Episodes</h2>
-              <select class="select" id="seasonSelect" aria-label="Season">
-                ${info.seasons.map((s) => `<option value="${s.season}" ${s.season === se ? "selected" : ""}>${esc(s.name || `Season ${s.season}`)} · ${s.episode_count} eps</option>`).join("")}
-              </select>
-            </div>
-            <div class="episodes" id="episodesList"><div class="skeleton" style="width:100%;aspect-ratio:auto;height:80px;border-radius:10px"></div></div>
-          </section>`
-        : ""
+    if (page === "mylist") {
+      myList();
+      return;
     }
-    ${info.recommendations?.length ? `<section class="row"><div class="row-head"><h2 class="row-title">More like this</h2></div>
-        <div class="row-strip">${info.recommendations.map(card).join("")}</div></section>` : ""}
-  `;
-  wireListButtons(view);
-  $("#embedBtn")?.addEventListener("click", async () => {
-    const code = `<iframe src="${embedSrc}" width="100%" height="100%" frameborder="0" allow="autoplay; fullscreen; picture-in-picture" allowfullscreen></iframe>`;
-    try {
-      await navigator.clipboard.writeText(code);
-      notify("Embed code copied");
-    } catch {
-      notify(embedSrc);
+    if (page === "categories") {
+      categories();
+      return;
     }
-  });
-
-  // lazy availability check
-  const checkParams = { type, id, se: String(isSeries ? se : 0), ep: String(isSeries ? ep : 0), title: info.name, year: info.year || "", alt: info.original_name || "" };
-  if (info.imdb_id) checkParams.imdb = info.imdb_id;
-  resolvePlay(checkParams)
-    .then((p) => {
-      const chip = $("#availChip");
-      if (!chip) return;
-      if (p.available) {
-        chip.textContent = `✓ ${p.match.name}`;
-        chip.title = `Match ${Math.round((p.match.score || 0) * 100)}%`;
-      } else {
-        chip.textContent = "Not matched automatically";
-        chip.style.borderColor = "rgba(242,182,50,.45)";
-        const btn = $("#playBtn");
-        if (btn) {
-          btn.textContent = "▶ Pick a source";
-          btn.classList.remove("btn-primary");
-          btn.classList.add("btn-ghost");
-        }
-      }
-    })
-    .catch(() => {
-      const chip = $("#availChip");
-      if (chip) chip.textContent = "";
-    });
-
-  if (isSeries) {
-    const list = $("#episodesList");
-    const select = $("#seasonSelect");
-    const draw = async (seasonNumber) => {
-      list.innerHTML = `<div class="skeleton" style="width:100%;aspect-ratio:auto;height:80px;border-radius:10px"></div>`;
-      try {
-        const data = await getSeason(id, seasonNumber);
-        list.innerHTML = data.episodes
-          .map((e) => {
-            const key = `${type}-${id}:${e.se}:${e.ep}`;
-            const p = progress[key];
-            const meta = [e.runtime ? `${e.runtime}m` : "", e.air_date ? String(e.air_date).slice(0, 10) : ""].filter(Boolean).join(" · ");
-            return `<a class="ep ${p?.time > 10 ? "watched" : ""}" href="#/watch/${slug}?se=${e.se}&ep=${e.ep}" title="${esc(e.name || "")}">
-              <span class="ep-n">${e.ep}</span>
-              <span class="ep-thumb">${e.still_url ? `<img loading="lazy" src="${esc(e.still_url)}" alt="" onerror="this.remove()" />` : ""}</span>
-              <span class="ep-info">
-                <b>${esc(e.name || `Episode ${e.ep}`)}</b>
-                ${meta ? `<small>${esc(meta)}</small>` : ""}
-                ${e.overview ? `<p>${esc(e.overview)}</p>` : ""}
-              </span>
-            </a>`;
-          })
-          .join("");
-      } catch (err) {
-        list.innerHTML = `<div class="empty" style="padding:20px">${esc(err.message)}</div>`;
-      }
-    };
-    draw(Number(select.value));
-    select.addEventListener("change", () => draw(Number(select.value)));
+    if (!(page === "title" && current && current.key === a + ":" + b)) app.innerHTML = skeleton();
+    if (page === "title") await detail(t, a, b);
+    else if (page === "hub") await hub(t, arg);
+    else if (page === "genre") await genrePage(t, arg);
+    else if (page === "person") await person(t, arg);
+    else await home(t);
+  } catch (e) {
+    if (t !== token) return;
+    app.innerHTML = message(`<p><b>Couldn't load from TMDB.</b></p><p>${esc(e.message)}</p><p>Check your internet.</p>`, true);
   }
 }
-
-async function renderMyList() {
-  document.title = "My List — Bandit";
-  setActiveNav("mylist");
-  const items = getList();
-  view.innerHTML = `<div class="page-head"><h1>My List</h1><p>${items.length ? `${items.length} saved title${items.length === 1 ? "" : "s"}` : "Nothing saved yet"}</p></div>`;
-  if (!items.length) {
-    view.insertAdjacentHTML("beforeend", `<div class="empty">Your list is empty. Open any title and choose <b>+ My List</b> to save it here.</div>`);
-    return;
+addEventListener("hashchange", () => {
+  const r = location.hash.slice(1) || "home";
+  if (r !== route) {
+    route = r;
+    closePlayer();
+    render();
+    scrollTo(0, 0);
   }
-  const grid = document.createElement("div");
-  grid.className = "grid";
-  grid.innerHTML = items.map((m) => card({ type: m.type, id: m.id, slug: m.slug || `${m.type}-${m.id}`, name: m.name, poster_url: m.poster_url, year: m.year, rating: m.rating })).join("");
-  view.appendChild(grid);
-}
+});
 
-function splitSlug(slug) {
-  const m = String(slug || "").match(/^(movie|tv)-(\d+)$/);
-  return m ? [m[1], m[2]] : [null, null];
-}
+/* ========== player (Series Player UI + adaptive Bandit streams) ========== */
+let P = null,
+  currentPlayer = null,
+  playNo = 0;
+const audioPrefs = new Map(); // title key -> selected MovieBox audio version
+const vkey = (x, s, e) => (x.type === "tv" ? `${x.key}:${s}:${e}` : x.key);
 
-/* ══════════════════════════════════════════════════════════════
-   PLAYER — Harbor-style controls, HD streams
-   ══════════════════════════════════════════════════════════════ */
-
-const ICON = {
+const P_ICON = {
   play: '<svg viewBox="0 0 24 24"><path class="f" d="M6 4l14 8-14 8z"/></svg>',
   pause: '<svg viewBox="0 0 24 24"><path class="f" d="M6 4h4v16H6zM14 4h4v16h-4z"/></svg>',
-  vol: '<svg viewBox="0 0 24 24"><path class="f" d="M3 9h4l5-4v14l-5-4H3z"/><path d="M16 8a5 5 0 0 1 0 8M19 5a9 9 0 0 1 0 14"/></svg>',
-  mute: '<svg viewBox="0 0 24 24"><path class="f" d="M3 9h4l5-4v14l-5-4H3z"/><path d="M16 9l5 6M21 9l-5 6"/></svg>',
+  vol: '<svg viewBox="0 0 24 24"><path d="M3 9h4l5-4v14l-5-4H3zM16 8a5 5 0 0 1 0 8M19 5a9 9 0 0 1 0 14"/></svg>',
+  mute: '<svg viewBox="0 0 24 24"><path d="M3 9h4l5-4v14l-5-4H3zM16 9l5 6M21 9l-5 6"/></svg>',
 };
+const POPS = ["pEps", "pTracks", "pSpeed", "pQuality"];
+const epCache = new Map();
+let hideT = null,
+  pvToastT = null;
 
-/* video lives in a closed shadow root: inspecting the player only shows <bandit-player> */
-const stageEl = $("#stage");
-const stageRoot = stageEl.attachShadow({ mode: "closed" });
-stageRoot.innerHTML = `<style>video{position:absolute;inset:0;width:100%;height:100%;object-fit:contain;background:#000;display:block}</style><slot></slot><video playsinline preload="metadata"></video>`;
-const hiddenVideo = stageRoot.querySelector("video");
+const pEl = (id) => document.querySelector(`#player #${id}`);
 
-const P = {
-  el: $("#player"),
-  v: hiddenVideo,
-  ui: $("#ui"),
-  empty: $("#empty"),
-  msg: $("#emptyMsg"),
-  extra: $("#emptyExtra"),
-  spinner: $("#spinner"),
-  titleEl: $("#title"),
-  subEl: $("#sub"),
-  ptoast: $("#toast"),
-  bar: $("#bar"),
-  fill: $("#fill"),
-  time: $("#time"),
-  playBtn: $("#play"),
-  rw: $("#rw"),
-  fw: $("#fw"),
-  mute: $("#mute"),
-  volR: $("#volR"),
-  nextBtn: $("#nextBtn"),
-  epsBtn: $("#epsBtn"),
-  trkBtn: $("#trkBtn"),
-  spdBtn: $("#spdBtn"),
-  fsBtn: $("#fsBtn"),
-  nextPop: $("#next"),
-  nextIn: $("#nextIn"),
-  nextTxt: $("#nextTxt"),
-  epsPop: $("#eps"),
-  epsTitle: $("#epsTitle"),
-  epsList: $("#epsList"),
-  epsClose: $("#epsClose"),
-  epsSeasons: $("#epsSeasons"),
-  pauseInfo: $("#pauseInfo"),
-  pauseTitle: $("#pauseTitle"),
-  pauseMeta: $("#pauseMeta"),
-  pauseDesc: $("#pauseDesc"),
-  trkPop: $("#tracks"),
-  qualityList: $("#qualityList"),
-  audioList: $("#audioList"),
-  subList: $("#subList"),
-  speedPop: $("#speed"),
-  speedR: $("#speedR"),
-  speedV: $("#speedV"),
-  matchBtn: $("#matchBtn"),
-  backBtn: $("#back"),
-  ctxSheet: $("#ctxSheet"),
-  ctxCard: $("#ctxCard"),
-  embed: !!EMBED,
-  open: false,
-  ctx: null,
-  sources: [],
-  subtitles: [],
-  audioTracks: [],
-  matches: [],
-  seasonEps: null,
-  quality: "auto",
-  audioId: "orig",
-  subCode: "off",
-  speed: 1,
-  hideTimer: null,
-  saveTimer: null,
-  toastTimer: null,
-  activeSubUrl: null,
-  epoch: 0,
-};
-
-const watchSrc = (id, slug, se, ep, resolution) => {
-  const apiBase = String(window.__BANDIT_API_BASE__ || "").replace(/\/+$/, "");
-  const q = new URLSearchParams({ detail_path: slug, se: String(se), ep: String(ep) });
-  if (resolution && resolution !== "auto") q.set("resolution", String(resolution));
-  return `${apiBase}/watch/${encodeURIComponent(id)}?${q.toString()}`;
-};
-const streamApi = (id, slug, se, ep) => {
-  const apiBase = String(window.__BANDIT_API_BASE__ || "").replace(/\/+$/, "");
-  return `${apiBase}/api/stream/${encodeURIComponent(id)}?detail_path=${encodeURIComponent(slug)}&se=${se}&ep=${ep}`;
-};
-
-function pToast(msg) {
-  P.ptoast.textContent = msg;
-  P.ptoast.style.display = "block";
-  clearTimeout(P.toastTimer);
-  P.toastTimer = setTimeout(() => (P.ptoast.style.display = "none"), 2000);
+function pvToast(t) {
+  const el = pEl("pToast");
+  if (!el) return;
+  el.textContent = t;
+  el.classList.add("on");
+  clearTimeout(pvToastT);
+  pvToastT = setTimeout(() => el.classList.remove("on"), 950);
 }
 
-function setPlayIcon() {
-  P.playBtn.innerHTML = P.v.paused ? ICON.play : ICON.pause;
-}
-function setMuteIcon() {
-  P.mute.innerHTML = P.v.muted || !P.v.volume ? ICON.mute : ICON.vol;
+function fmtTime(t) {
+  if (!isFinite(t) || t < 0) t = 0;
+  t = Math.floor(t);
+  const h = Math.floor(t / 3600),
+    m = Math.floor((t % 3600) / 60),
+    s = t % 60;
+  return (h ? h + ":" + (m < 10 ? "0" : "") : "") + m + ":" + (s < 10 ? "0" : "") + s;
 }
 
-/* popups */
-const POPS = ["next", "eps", "tracks", "speed"];
-const POP_EL = { next: () => P.nextPop, eps: () => P.epsPop, tracks: () => P.trkPop, speed: () => P.speedPop };
-const popEl = (id) => POP_EL[id]();
+function shell(title, sub, inner, yt) {
+  teardownEngines();
+  const el = $("#player");
+  el.classList.add("on");
+  el.classList.toggle("yt", !!yt);
+  el.innerHTML = `<div class="ptop"><button class="ib" data-act="close" aria-label="Close player">✕</button><div><b>${esc(title)}</b><div class="meta">${esc(sub || "")}</div></div><span class="sp"></span><span id="pctl" class="pctl"></span></div>${inner}`;
+  return el;
+}
+function stateScreen(title, sub, inner) {
+  teardownEngines();
+  const el = $("#player");
+  el.classList.add("on");
+  el.classList.remove("yt");
+  el.innerHTML = `<div class="ptop"><button class="ib" data-act="close" aria-label="Close player">✕</button><div><b>${esc(title)}</b><div class="meta">${esc(sub || "")}</div></div></div><div class="pstate">${inner}</div>`;
+  return el;
+}
+function youtube(key, title, sub, note) {
+  shell(
+    title,
+    sub,
+    `<div style="height:66px"></div><iframe allow="autoplay; encrypted-media; fullscreen; picture-in-picture" allowfullscreen referrerpolicy="strict-origin-when-cross-origin" src="https://www.youtube-nocookie.com/embed/${encodeURIComponent(key)}?autoplay=1&playsinline=1&rel=0"></iframe><div class="pc"><div><span class="meta">${esc(note || "")}</span><span class="sp"></span><a class="btn" target="_blank" rel="noopener" href="https://www.youtube.com/watch?v=${encodeURIComponent(key)}">Open in YouTube</a></div></div>`,
+    true
+  );
+}
+
+function watchUrl(subjectId, detailPath, se, ep, resolution) {
+  const local = /^(localhost|127\.0\.0\.1|\[::1\])$/.test(location.hostname);
+  const qs = new URLSearchParams({
+    se: String(se),
+    ep: String(ep),
+    detail_path: detailPath || String(subjectId),
+    resolution: String(resolution || 0),
+  });
+  if (STREAM_BASE && !local) {
+    return `${STREAM_BASE}/api/watch?subject_id=${encodeURIComponent(subjectId)}&${qs.toString()}`;
+  }
+  return `${API_BASE}/watch/${encodeURIComponent(subjectId)}?${qs.toString()}`;
+}
+
+function dashUrl(subjectId, se, ep, res, file) {
+  const r = parseInt(res, 10) || 0;
+  const prefix = r > 0 ? `${r}p/` : "";
+  return `${API_BASE}/dash/${encodeURIComponent(subjectId)}/${se}/${ep}/${prefix}${encodeURIComponent(file)}`;
+}
+
+const fileFromUrl = (url) => {
+  try {
+    const p = new URL(url, location.href).pathname;
+    return p.split("/").filter(Boolean).pop() || "index.mpd";
+  } catch (e) {
+    return "index.mpd";
+  }
+};
+const isH264 = (c) => /h264|avc/i.test(String(c || ""));
+const isHevc = (c) => /hevc|hvc|h265/i.test(String(c || ""));
+const canPlayHevc = () => {
+  try {
+    const ms = window.MediaSource || window.WebKitMediaSource;
+    return !!(ms && ms.isTypeSupported && ms.isTypeSupported('video/mp4; codecs="hev1.1.6.L93.B0"'));
+  } catch (e) {
+    return false;
+  }
+};
+
+async function play(type, id, s, e) {
+  if (type !== "movie" && type !== "tv") return;
+  try {
+    if (!current || current.key !== type + ":" + id) {
+      go(`title/${type}/${id}`);
+      await waitFor(type + ":" + id);
+    }
+    const x = current,
+      p = me().progress[x.key];
+    s = s || p?.season || x.seasons[0]?.season_number || 1;
+    e = e || p?.episode || 1;
+    const label = x.type === "tv" ? `S${s} E${e}` : "";
+    const start =
+      p && p.season === (x.type === "tv" ? s : undefined) && p.episode === (x.type === "tv" ? e : undefined)
+        ? p.pos
+        : 0;
+    const no = ++playNo;
+    if (P && P.v) keep();
+    teardownEngines();
+    const manual = DB.videos[vkey(x, s, e)];
+    if (manual) {
+      playerOpen(x, s, e, label, start, manual, null);
+      return;
+    }
+    P = { x, s, e, label, v: null, saved: 0, ui: false };
+    currentPlayer = null;
+    stateScreen(
+      x.title,
+      label || String(x.year || ""),
+      `<div class="pwait"></div><b>Resolving stream…</b><p>Matching this title and loading available qualities.</p>`
+    );
+    const se = x.type === "tv" ? s : 0,
+      ep = x.type === "tv" ? e : 0;
+    const pparams = new URLSearchParams({
+      type: x.type,
+      id: String(x.id),
+      se: String(se),
+      ep: String(ep),
+      title: x.title,
+      year: x.year ? String(x.year) : "",
+    });
+    const pr = await fetch(`${API_BASE}/tmdb/play?${pparams.toString()}`);
+    const resolved = await pr.json().catch(() => ({}));
+    if (no !== playNo) return;
+    if (!pr.ok || !resolved.available) {
+      failPlay(x, s, e, label, resolved);
+      return;
+    }
+    const originalId = String(resolved.subject_id || "");
+    const pref = audioPrefs.get(x.key);
+    const tryStream = async (sid) => {
+      const q = new URLSearchParams({
+        detail_path: sid || originalId,
+        se: String(se),
+        ep: String(ep),
+      });
+      const sr = await fetch(`${API_BASE}/api/stream/${encodeURIComponent(sid || originalId)}?${q.toString()}`);
+      const data = await sr.json().catch(() => ({}));
+      return { ok: sr.ok, data };
+    };
+    let streamId = originalId;
+    let data;
+    let srOk = false;
+    if (pref && pref.subject_id && String(pref.subject_id) !== originalId) {
+      const attempt = await tryStream(pref.subject_id);
+      if (no !== playNo) return;
+      if (attempt.ok && (attempt.data.sources || []).length) {
+        streamId = String(pref.subject_id);
+        data = attempt.data;
+        srOk = true;
+      }
+    }
+    if (!srOk) {
+      const attempt = await tryStream(originalId);
+      if (no !== playNo) return;
+      data = attempt.data;
+      srOk = attempt.ok;
+    }
+    if (!srOk || !(data.sources || []).length) {
+      failPlay(x, s, e, label, { reason: data.error || "no_stream" });
+      return;
+    }
+    const sources = (data.sources || []).filter((src) => src && src.url);
+    if (!sources.length) {
+      failPlay(x, s, e, label, { reason: "no_stream" });
+      return;
+    }
+    const resolvedNow = {
+      ...resolved,
+      subject_id: streamId,
+      detail_path: streamId,
+    };
+    playerOpen(x, s, e, label, start, null, { resolved: resolvedNow, data, sources });
+  } catch (err) {
+    if (P && P.x) failPlay(P.x, P.s, P.e, P.label, { reason: err.message || String(err) });
+    else toast("Could not start playback");
+  }
+}
+
+function failPlay(x, s, e, label, info) {
+  const reasons = {
+    not_on_moviebox: "Not found in the source library.",
+    subject_not_found: "The source library has no stream for this title.",
+    dash_only: "Only an adaptive stream is available for this title.",
+    hevc_unsupported:
+      "This title is encoded in H.265/HEVC. This browser can't decode H.265 natively and the built-in HEVC transcoder is unavailable here.",
+    tmdb_key_missing: "TMDB key is not configured on the server.",
+    no_stream: "No playable stream was returned.",
+    stream_error: "The stream could not be loaded. Try another quality or title.",
+  };
+  const msg =
+    info?.message ||
+    reasons[info?.reason] ||
+    (info?.reason && String(info.reason).length < 160 ? info.reason : "Could not start playback.");
+  const cands = (info?.candidates || []).map((c) => c.name).filter(Boolean).slice(0, 4);
+  teardownEngines();
+  P = null;
+  currentPlayer = null;
+  const v = x.videos?.[0];
+  stateScreen(
+    x.title,
+    label || String(x.year || ""),
+    `<b>Playback unavailable</b><p>${esc(msg)}</p>${cands.length ? `<p class="meta">Closest matches: ${esc(cands.join(", "))}</p>` : ""}<div class="btns">${v ? `<button class="btn p" data-act="trailer">▶ Trailer</button>` : ""}<button class="btn" data-go="title/${x.type}/${x.id}">‹ Back to details</button></div>`
+  );
+}
+
+function teardownEngines() {
+  if (!P) return;
+  try {
+    if (P.dash) P.dash.destroy();
+  } catch (e) {}
+  try {
+    if (P.hls) P.hls.destroy();
+  } catch (e) {}
+  try {
+    if (P.hevcCleanup) P.hevcCleanup();
+  } catch (e) {}
+  P.dash = null;
+  P.hls = null;
+  P.hevcCleanup = null;
+}
+
+function playerMarkup() {
+  return `<video id="pV" crossorigin="anonymous" playsinline webkit-playsinline x5-playsinline preload="metadata"></video>
+<div class="ui" id="pUi">
+  <div class="top">
+    <button class="ib" id="pBack" title="Back" aria-label="Back"><svg viewBox="0 0 24 24"><path d="M20 12H4M10 6l-6 6 6 6"/></svg></button>
+    <button class="ib" id="pRep" title="Report a problem" aria-label="Report a problem"><svg viewBox="0 0 24 24"><path d="M5 21V3M5 4h12l-3 4 3 4H5"/></svg></button>
+  </div>
+  <div class="p-toast" id="pToast"></div>
+  <div class="pop" id="pNext"><h3>Next Episode</h3><div class="in" id="pNextIn"><div class="th" id="pNextTh"><svg width="28" height="28" viewBox="0 0 24 24"><path fill="#fff" d="M7 4l13 8-13 8z"/></svg></div><div id="pNextTxt"></div></div></div>
+  <div class="ov" id="pEps">
+    <div class="rate"><b id="pRateAge">13+</b><span id="pRateTxt"></span></div>
+    <button class="x" id="pEpsX" title="Close" aria-label="Close"><svg viewBox="0 0 24 24"><path d="M4 4l16 16M20 4L4 20"/></svg></button>
+    <div class="dock">
+      <div class="t2s"><button class="t2 on" id="pTEps">Episodes</button><button class="t2" id="pLike">You May Also Like</button><select class="spick" id="pSeasonSel" aria-label="Season"></select></div>
+      <div class="rw">
+        <button class="arr l off" id="pAL" title="Previous" aria-label="Previous"><svg viewBox="0 0 24 24"><path d="M15 5l-7 7 7 7"/></svg></button>
+        <div class="cards" id="pEpsList"></div>
+        <button class="arr r" id="pAR" title="Next" aria-label="Next"><svg viewBox="0 0 24 24"><path d="M9 5l7 7-7 7"/></svg></button>
+      </div>
+    </div>
+  </div>
+  <div class="pop" id="pTracks">
+    <div><h3>Audio</h3><div id="pAudioList"></div></div>
+    <div><h3>Subtitles</h3><div id="pSubList"></div></div>
+  </div>
+  <div class="pop" id="pQuality"><h3>Quality</h3><div id="pQList"></div></div>
+  <div class="pop" id="pSpeed"><div class="v" id="pSpeedV">1.0x</div><input id="pSpeedR" type="range" min="0.5" max="2" step="0.25" value="1" aria-label="Playback speed"></div>
+  <div class="bot">
+    <div class="seek"><div class="bar" id="pBar"><div class="fill" id="pFill"></div></div><div class="time" id="pTime">0:00</div></div>
+    <div class="row">
+      <button class="ib" id="pPlay" title="Play/Pause" aria-label="Play or pause"></button>
+      <button class="ib" id="pRw" title="Back 10s" aria-label="Back 10 seconds"><svg viewBox="0 0 24 24"><path d="M4 12a8 8 0 1 0 3-6.2M4 4v5h5"/><text x="12" y="16" fill="#fff" stroke="none" font-size="8" text-anchor="middle" font-weight="700">10</text></svg></button>
+      <button class="ib" id="pFw" title="Forward 10s" aria-label="Forward 10 seconds"><svg viewBox="0 0 24 24"><path d="M20 12a8 8 0 1 1-3-6.2M20 4v5h-5"/><text x="12" y="16" fill="#fff" stroke="none" font-size="8" text-anchor="middle" font-weight="700">10</text></svg></button>
+      <div class="vol"><button class="ib" id="pMute" title="Mute" aria-label="Mute"></button><input id="pVolR" type="range" min="0" max="1" step="0.05" value="1" aria-label="Volume"></div>
+      <div class="title" id="pTitle"></div>
+      <span class="nw" id="pNw"><button class="ib" id="pNextBtn" title="Next episode" aria-label="Next episode"><svg viewBox="0 0 24 24"><path d="M6 4l12 8-12 8zM20 4v16"/></svg></button><div class="nh"><div class="nhc" id="pNhc"></div></div></span>
+      <button class="ib" id="pEpsBtn" title="Episodes" aria-label="Episodes"><svg viewBox="0 0 24 24"><rect x="3" y="9" width="14" height="10" rx="1"/><path d="M7 6h14v10M10 3h11"/></svg></button>
+      <button class="ib" id="pTrkBtn" title="Audio &amp; subtitles" aria-label="Audio and subtitles"><svg viewBox="0 0 24 24"><path d="M3 4h18v13H10l-4 3v-3H3zM7 9h10M7 13h6"/></svg></button>
+      <button class="ib" id="pSpdBtn" title="Speed" aria-label="Speed"><svg viewBox="0 0 24 24"><path d="M3.5 18a9 9 0 1 1 17 0"/><path d="M12 14l4-5"/><circle cx="12" cy="15" r="1.6" class="f"/></svg></button>
+      <button class="ib" id="pQBtn" title="Quality" aria-label="Quality"><span class="qbadge" id="pQBadge">HD</span></button>
+      <button class="ib" id="pFsBtn" title="Fullscreen" aria-label="Fullscreen"><svg viewBox="0 0 24 24"><path d="M4 9V4h5M15 4h5v5M20 15v5h-5M9 20H4v-5"/></svg></button>
+    </div>
+  </div>
+</div>`;
+}
+
 function anyPop() {
-  return POPS.some((p) => popEl(p).classList.contains("on"));
+  return POPS.some((id) => pEl(id)?.classList.contains("on"));
 }
 function closePops() {
-  POPS.forEach((p) => popEl(p).classList.remove("on"));
-  if (P.pauseInfo) refreshPause();
+  POPS.forEach((id) => pEl(id)?.classList.remove("on"));
 }
 function togglePop(id) {
-  const el = popEl(id);
+  const el = pEl(id);
+  if (!el) return;
   const was = el.classList.contains("on");
   closePops();
   if (!was) {
     el.classList.add("on");
-    wakeUi();
-    const first = visibleFocusables(el)[0];
-    if (first) focusEl(first);
+    pEl("pNext")?.classList.remove("on");
   }
-  refreshPause();
+}
+function wake() {
+  const ui = pEl("pUi");
+  if (!ui || !P) return;
+  ui.classList.remove("hide");
+  clearTimeout(hideT);
+  hideT = setTimeout(() => {
+    if (!P || !P.v || P.v.paused || anyPop() || pEl("pEps")?.classList.contains("on") || pEl("pSpeed")?.classList.contains("on")) return;
+    pEl("pUi")?.classList.add("hide");
+  }, 3000);
 }
 
-/* pause details (Netflix-style "you're watching" screen) */
-function setPauseDetails() {
-  const c = P.ctx;
-  if (!c) return;
-  const info = c.info || {};
-  const meta = [];
-  P.pauseTitle.textContent = c.title || c.matchName || "";
-  if (c.type === "tv") {
-    const ei = c.epInfo;
-    if (ei?.name) meta.push(`Episode ${c.ep} · ${ei.name}`);
-    else meta.push(`S${c.se} E${c.ep}`);
-    if (ei?.runtime) meta.push(`${ei.runtime}m`);
-    if (ei?.air_date) meta.push(String(ei.air_date).slice(0, 4));
-    if (ei?.rating) meta.push(`★ ${ei.rating}`);
-    P.pauseDesc.textContent = ei?.overview || info.overview || "";
-  } else {
-    if (info.year) meta.push(info.year);
-    if (info.runtime) meta.push(`${info.runtime}m`);
-    if (info.rating) meta.push(`★ ${info.rating}`);
-    (info.genres || []).slice(0, 3).forEach((g) => meta.push(g));
-    P.pauseDesc.textContent = info.overview || "";
+function audioTracksFromContext(ctx) {
+  const data = ctx?.data || {};
+  if (Array.isArray(data.audio_tracks) && data.audio_tracks.length) return data.audio_tracks;
+  const cur = String(ctx?.resolved?.subject_id || "");
+  const out = [];
+  const seen = new Set();
+  for (const d of ctx?.resolved?.dubs || []) {
+    if (!d || !d.subjectId) continue;
+    const name = String(d.lanName || d.lanCode || "Audio").trim();
+    if (!d.original && /\bsub(?:s|titles?|bed)?\b/i.test(name) && !/\bdub\b/i.test(name)) continue;
+    const id = String(d.subjectId);
+    if (seen.has(id)) continue;
+    seen.add(id);
+    out.push({ subject_id: id, language: name, code: d.lanCode || null, original: !!d.original });
   }
-  P.pauseMeta.textContent = meta.join("  ·  ");
-  P.pauseDesc.hidden = !P.pauseDesc.textContent;
-}
-function refreshPause() {
-  const show =
-    P.open &&
-    !!P.v.src &&
-    P.v.paused &&
-    !P.empty.classList.contains("on") &&
-    !anyPop();
-  setPauseDetails();
-  P.pauseInfo.classList.toggle("on", show);
+  if (cur && !out.some((t) => t.subject_id === cur)) {
+    out.unshift({ subject_id: cur, language: "Original Audio", code: null, original: true });
+  }
+  return out;
 }
 
-/* auto-hide chrome */
-function wakeUi() {
-  P.ui.classList.remove("hide");
-  clearTimeout(P.hideTimer);
-  if (P.v.paused || !P.open) return;
-  P.hideTimer = setTimeout(() => {
-    if (!P.v.paused && !anyPop()) {
-      if (P.ui.contains(document.activeElement)) document.activeElement.blur();
-      P.ui.classList.add("hide");
+function playerOpen(x, s, e, label, start, manualSrc, ctx, opts) {
+  if (P && P.v) keep();
+  teardownEngines();
+  const el = $("#player");
+  el.classList.add("on");
+  el.classList.remove("yt");
+  el.innerHTML = playerMarkup();
+
+  const v = pEl("pV");
+  if (manualSrc) v.removeAttribute("crossorigin");
+  const sub = label || (x.type === "movie" ? String(x.year || "") : "");
+  P = {
+    x,
+    s,
+    e,
+    label,
+    v,
+    ui: true,
+    start: start || 0,
+    seeked: false,
+    saved: 0,
+    manualSrc: manualSrc || null,
+    ctx: ctx || null,
+    engine: "none",
+    source: null,
+    quality: "auto",
+    subCode: "off",
+    levels: [],
+    dash: null,
+    hls: null,
+    hevcCleanup: null,
+    hlsSources: [],
+    dashSources: [],
+    mp4Sources: [],
+    episodes: [],
+    episodeSeason: s,
+    episodeTab: "eps",
+    started: false,
+    loadToken: 0,
+    audioId: String(ctx?.resolved?.subject_id || ""),
+    audioTracks: audioTracksFromContext(ctx),
+    audioSwitching: null,
+    resumePaused: !!(opts && opts.paused),
+  };
+  currentPlayer = P;
+
+  const tv = x.type === "tv";
+  pEl("pNw").style.display = tv ? "" : "none";
+  pEl("pEpsBtn").style.display = tv ? "" : "none";
+  pEl("pTitle").textContent = tv ? `${x.title} · S${s} E${e}` : x.title;
+  pEl("pRateAge").textContent = x.age || "13+";
+  pEl("pRateTxt").textContent = x.age ? "Viewer discretion advised" : "Viewer discretion advised";
+  pEl("pPlay").innerHTML = P_ICON.play;
+  pEl("pMute").innerHTML = P_ICON.vol;
+
+  if (opts) {
+    if (opts.volume != null) v.volume = Math.max(0, Math.min(1, +opts.volume || 0));
+    if (opts.muted != null) v.muted = !!opts.muted;
+    if (opts.speed) {
+      const sp = Math.max(0.5, Math.min(2, +opts.speed || 1));
+      pEl("pSpeedR").value = String(sp);
+      pEl("pSpeedV").textContent = sp.toFixed(2).replace(/0$/, "") + "x";
     }
-  }, 3200);
-}
-P.el.addEventListener("mousemove", wakeUi);
-P.el.addEventListener("pointerdown", wakeUi);
-P.el.addEventListener("touchstart", wakeUi, { passive: true });
+    pEl("pVolR").value = v.muted ? 0 : v.volume;
+    pEl("pMute").innerHTML = v.muted || v.volume === 0 ? P_ICON.mute : P_ICON.vol;
+  }
 
-/* loading / error / match picker */
-function showLoading(msg) {
-  P.spinner.style.display = "block";
-  P.msg.innerHTML = esc(msg || "Loading…");
-  P.extra.innerHTML = "";
-  P.empty.classList.add("on");
-}
-function hideEmpty() {
-  P.empty.classList.remove("on");
-  if (P.pauseInfo) refreshPause();
-}
-function showErrorPanel(title, message, opts = {}) {
-  P.spinner.style.display = "none";
-  P.msg.innerHTML = `<b>${esc(title)}</b>${esc(message)}`;
-  P.extra.innerHTML = `
-    <div class="empty-actions">
-      ${opts.retry ? `<button class="btn btn-primary" id="emptyRetry">Retry</button>` : ""}
-      <button class="btn btn-ghost" id="emptyBack">Back to title</button>
-    </div>`;
-  P.empty.classList.add("on");
-  $("#emptyRetry")?.addEventListener("click", () => opts.retry());
-  $("#emptyBack")?.addEventListener("click", () => {
-    hideEmpty();
-    location.hash = P.ctx?.backHref || "#/";
-  });
-  requestAnimationFrame(() => focusEl(P.extra.querySelector(".match-item") || $("#emptyBack")));
-}
-function showMatchPanel(resolved, se, ep) {
-  P.spinner.style.display = "none";
-  P.msg.innerHTML = `<b>Pick the right title</b>Nothing matched automatically. Pick the right one and it plays here.`;
-  const picks = (resolved.suggestions?.length ? resolved.suggestions : resolved.candidates || []).slice(0, 10);
-  const rows = picks
-    .map(
-      (m) => `<button class="match-item" data-slug="${esc(m.slug)}">
-        <span>${esc(m.name)}</span>
-        <span class="match-meta">${esc([m.year, m.type === "tv" ? "Series" : m.type === "movie" ? "Movie" : ""].filter(Boolean).join(" · "))}</span>
-      </button>`
-    )
-    .join("");
-  P.extra.innerHTML = `
-    ${rows ? `<div class="match-list">${rows}</div>` : `<p style="color:#9b9bb0;font-size:13px">No matching titles found for this one.</p>`}
-    <div class="empty-actions">
-      <button class="btn btn-ghost" id="emptyBack">Back to title</button>
-    </div>`;
-  P.empty.classList.add("on");
-  P.extra.querySelectorAll(".match-item").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      hideEmpty();
-      goWatch(P.ctx.slug, se, ep, btn.dataset.slug);
-    });
-  });
-  $("#emptyBack")?.addEventListener("click", () => {
-    hideEmpty();
-    location.hash = P.ctx?.backHref || "#/";
-  });
-  requestAnimationFrame(() => focusEl(P.extra.querySelector(".match-item") || $("#emptyRetry") || $("#emptyBack")));
-}
+  const data = ctx?.data || {};
+  const srcs = (ctx?.sources || []).filter((src) => src && src.url);
+  P.hlsSources = srcs.filter((src) => src.kind === "hls");
+  P.dashSources = srcs.filter((src) => src.kind === "dash");
+  P.mp4Sources = srcs.filter((src) => src.kind !== "hls" && src.kind !== "dash");
+  if (opts?.quality && opts.quality !== "auto") {
+    const want = parseInt(opts.quality, 10) || 0;
+    const heights = [...new Set(srcs.map((src) => parseInt(src.resolution, 10)).filter(Boolean))];
+    if (want) {
+      if (heights.includes(want)) P.quality = String(want);
+      else {
+        const lower = heights.filter((h) => h <= want).sort((a, b) => b - a)[0];
+        P.quality = lower ? String(lower) : "auto";
+      }
+    }
+  }
 
-function waitMetadata(timeout = 15000) {
-  return new Promise((resolve) => {
-    if (P.v.readyState >= 1) return resolve();
-    const done = () => {
-      P.v.removeEventListener("loadedmetadata", done);
-      clearTimeout(timer);
-      resolve();
+  /* ---------- subtitles (external tracks) ---------- */
+  const wantSub = opts?.subtitle || null;
+  let restoreTr = null;
+  for (const subRow of data.subtitles || []) {
+    if (!subRow || !subRow.url) continue;
+    const tr = document.createElement("track");
+    tr.kind = "subtitles";
+    tr.label = subRow.language || subRow.code || "Subtitle";
+    tr.srclang = subRow.code || "en";
+    tr.dataset.code = subRow.code || subRow.language || "sub";
+    tr.src = `${API_BASE}/api/subtitle?u=${encodeURIComponent(subRow.url)}`;
+    v.appendChild(tr);
+    if (
+      wantSub &&
+      !restoreTr &&
+      ((wantSub.label && tr.label === wantSub.label) || (wantSub.code && tr.srclang === wantSub.code))
+    ) {
+      restoreTr = tr;
+    }
+  }
+  if (restoreTr) {
+    const wantLabel = restoreTr.label,
+      wantCode = restoreTr.srclang;
+    try {
+      restoreTr.default = true;
+    } catch (e) {}
+    const applySub = () => {
+      if (!P || P.v !== v) return;
+      const tt = [...(v.textTracks || [])].filter((t) => t.kind === "subtitles" || t.kind === "captions");
+      const hit =
+        tt.find((t) => t.label === wantLabel) || (wantCode && tt.find((t) => t.language === wantCode));
+      if (hit) tt.forEach((t) => (t.mode = t === hit ? "showing" : "disabled"));
     };
-    const timer = setTimeout(done, timeout);
-    P.v.addEventListener("loadedmetadata", done);
+    applySub();
+    setTimeout(applySub, 250);
+  }
+
+  /* ---------- wire controls ---------- */
+  const toggle = () => {
+    if (!P || !P.v) return;
+    if (v.paused) v.play().catch(() => {});
+    else v.pause();
+  };
+  const skip = (n) => {
+    if (!P || !P.v) return;
+    v.currentTime = Math.min(v.duration || 1e9, Math.max(0, (v.currentTime || 0) + n));
+    pvToast((n > 0 ? "+" : "") + n + "s");
+  };
+  pEl("pPlay").onclick = toggle;
+  pEl("pRw").onclick = () => skip(-10);
+  pEl("pFw").onclick = () => skip(10);
+  pEl("pBack").onclick = () => {
+    closePlayer();
+    render();
+  };
+  pEl("pRep").onclick = () => pvToast("Try another quality if playback stalls");
+  v.onclick = () => {
+    if (anyPop()) closePops();
+    else toggle();
+    wake();
+  };
+  v.ondblclick = () => toggleFs();
+  const toggleFs = () => {
+    if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
+    else if (el.requestFullscreen) el.requestFullscreen().catch(() => {});
+    else if (v.webkitEnterFullscreen) v.webkitEnterFullscreen();
+  };
+  pEl("pFsBtn").onclick = toggleFs;
+  pEl("pBar").onclick = (ev) => {
+    const r = pEl("pBar").getBoundingClientRect();
+    if (v.duration && isFinite(v.duration)) {
+      v.currentTime = ((ev.clientX - r.left) / r.width) * v.duration;
+      wake();
+    }
+  };
+  pEl("pVolR").oninput = () => {
+    v.volume = +pEl("pVolR").value;
+    v.muted = false;
+    syncVol();
+  };
+  pEl("pMute").onclick = () => {
+    v.muted = !v.muted;
+    syncVol();
+  };
+  const syncVol = () => {
+    if (!P || P.v !== v) return;
+    pEl("pVolR").value = v.muted ? 0 : v.volume;
+    pEl("pMute").innerHTML = v.muted || v.volume === 0 ? P_ICON.mute : P_ICON.vol;
+  };
+  v.onvolumechange = syncVol;
+  v.onplay = () => {
+    if (!P || P.v !== v) return;
+    pEl("pPlay").innerHTML = P_ICON.pause;
+    wake();
+  };
+  v.onpause = () => {
+    if (!P || P.v !== v) return;
+    pEl("pPlay").innerHTML = P_ICON.play;
+    pEl("pUi")?.classList.remove("hide");
+    keep();
+  };
+
+  /* ---------- progress / time / next ---------- */
+  const maybeSeek = () => {
+    if (!P || P.v !== v || P.seeked) return;
+    if (P.start > 1 && isFinite(v.duration) && v.duration > P.start + 5) {
+      try {
+        v.currentTime = P.start;
+        P.seeked = true;
+      } catch (e) {}
+    }
+  };
+  v.onloadedmetadata = () => {
+    if (!P || P.v !== v) return;
+    maybeSeek();
+    updateQualityBadge();
+  };
+  v.ondurationchange = maybeSeek;
+  v.ontimeupdate = () => {
+    if (!P || P.v !== v) return;
+    const d = v.duration || 0;
+    pEl("pFill").style.width = (d && isFinite(d) ? (v.currentTime / d) * 100 : 0) + "%";
+    pEl("pTime").textContent = fmtTime(d && isFinite(d) ? d - v.currentTime : 0);
+    if (Date.now() - P.saved > 3000) {
+      P.saved = Date.now();
+      keep();
+    }
+    if (P.x.type === "tv" && d && isFinite(d) && d - v.currentTime < 30) showNext();
+    else if (!pEl("pEps")?.classList.contains("on")) hideNext();
+    updateQualityBadge();
+  };
+  v.onended = () => {
+    if (!P || P.v !== v) return;
+    const nx = nextEpInfo();
+    if (nx) playEpisode(nx.season, nx.ep);
+    else keep();
+  };
+  v.addEventListener("error", () => {
+    if (!P || P.v !== v) return;
+    if (P.manualSrc) return engineFail(P, "That video link could not be played.");
+    engineFail(P, hevcCopy(P.source));
   });
+  v.addEventListener("playing", () => {
+    if (!P || P.v !== v) return;
+    P.started = true;
+    // Audio-only symptom: HEVC source opened but no video plane decoded.
+    const srcCodec = P.source?.codec || "";
+    if (isHevc(srcCodec) || /\.mp4|\/watch\//.test(v.currentSrc || "")) {
+      setTimeout(() => {
+        if (!P || P.v !== v || v.paused) return;
+        if ((v.videoWidth || 0) === 0 && isHevc(srcCodec)) engineFail(P, hevcCopy(P.source));
+      }, 2500);
+    }
+  });
+  v.addEventListener("loadeddata", () => {
+    if (!P || P.v !== v) return;
+    maybeSeek();
+  });
+
+  /* ---------- popups / overlays ---------- */
+  pEl("pEpsX").onclick = closePops;
+  pEl("pEpsBtn").onclick = () => {
+    P.episodeTab = "eps";
+    renderEps();
+    togglePop("pEps");
+  };
+  pEl("pTEps").onclick = () => {
+    P.episodeTab = "eps";
+    renderEps();
+  };
+  pEl("pLike").onclick = () => {
+    P.episodeTab = "like";
+    renderEps();
+  };
+  pEl("pSeasonSel").onchange = () => {
+    P.episodeSeason = +pEl("pSeasonSel").value || P.s;
+    loadEpisodes(P.episodeSeason).then(() => {
+      if (P) renderEps();
+    });
+  };
+
+  pEl("pNextIn").onclick = () => {
+    const nx = nextEpInfo();
+    if (nx) playEpisode(nx.season, nx.ep);
+  };
+  pEl("pNextBtn").onclick = () => {
+    const nx = nextEpInfo();
+    if (nx) playEpisode(nx.season, nx.ep);
+    else pvToast("Last episode");
+  };
+  pEl("pNw").addEventListener("mouseenter", fillNH);
+  pEl("pNw").addEventListener("focusin", fillNH);
+
+  pEl("pTrkBtn").onclick = () => {
+    buildTracks();
+    togglePop("pTracks");
+  };
+  pEl("pSpdBtn").onclick = () => togglePop("pSpeed");
+  pEl("pSpeedR").oninput = () => {
+    v.playbackRate = +pEl("pSpeedR").value;
+    pEl("pSpeedV").textContent = (+pEl("pSpeedR").value).toFixed(2).replace(/0$/, "") + "x";
+  };
+  pEl("pQBtn").onclick = () => {
+    renderQualityMenu();
+    togglePop("pQuality");
+  };
+
+  /* ---------- episode cards carousel ---------- */
+  const cardsEl = pEl("pEpsList");
+  const updArr = () => {
+    if (!P) return;
+    pEl("pAL")?.classList.toggle("off", cardsEl.scrollLeft < 4);
+    pEl("pAR")?.classList.toggle(
+      "off",
+      cardsEl.scrollLeft + cardsEl.clientWidth >= cardsEl.scrollWidth - 4
+    );
+  };
+  pEl("pAL").onclick = () => cardsEl.scrollBy({ left: -cardsEl.clientWidth * 0.8, behavior: "smooth" });
+  pEl("pAR").onclick = () => cardsEl.scrollBy({ left: cardsEl.clientWidth * 0.8, behavior: "smooth" });
+  cardsEl.addEventListener("scroll", updArr);
+  cardsEl.addEventListener(
+    "wheel",
+    (ev) => {
+      if (Math.abs(ev.deltaY) > Math.abs(ev.deltaX)) {
+        ev.preventDefault();
+        cardsEl.scrollBy({ left: ev.deltaY * 2 });
+      }
+    },
+    { passive: false }
+  );
+  const jumpCards = () => {
+    cardsEl.style.scrollBehavior = "auto";
+    cardsEl.scrollLeft = 0;
+    cardsEl.style.scrollBehavior = "";
+    setTimeout(updArr, 60);
+    setTimeout(updArr, 600);
+  };
+  if (window.MutationObserver) new MutationObserver(jumpCards).observe(cardsEl, { childList: true });
+
+  el.onmousemove = wake;
+  el.ontouchstart = wake;
+
+  /* ---------- engine selection ---------- */
+  if (manualSrc) {
+    const low = manualSrc.split("?")[0].toLowerCase();
+    if (low.endsWith(".mpd") && window.dashjs) {
+      P.engine = "dash";
+      initDash(P, manualSrc);
+    } else if (low.endsWith(".m3u8") && window.Hls && window.Hls.isSupported()) {
+      P.engine = "hls";
+      initHls(P, manualSrc);
+    } else {
+      P.engine = "src";
+      P.source = { kind: "mp4", url: manualSrc, resolution: "Auto", codec: "" };
+      initSrc(P);
+    }
+  } else {
+    const hlsGood = P.hlsSources.filter((src) => isH264(src.codec) || !src.codec);
+    const hasHlsJs = !!(window.Hls && window.Hls.isSupported());
+    const nativeHls = !!v.canPlayType("application/vnd.apple.mpegurl");
+    if (hlsGood.length && (hasHlsJs || nativeHls)) {
+      P.engine = "hls";
+      P.levels = [...new Set(hlsGood.map((src) => parseInt(src.resolution, 10) || 0).filter(Boolean))]
+        .sort((a, b) => b - a)
+        .map((h, i) => ({ index: i, height: h, bitrate: 0, provisional: true }));
+      const se = x.type === "tv" ? s : 0,
+        ep = x.type === "tv" ? e : 0;
+      initHls(
+        P,
+        ABSUrl("dash") + `/${encodeURIComponent(ctx.resolved.subject_id)}/${se}/${ep}/master.m3u8`
+      );
+    } else if (P.dashSources.length && window.dashjs) {
+      P.engine = "dash";
+      const se = x.type === "tv" ? s : 0,
+        ep = x.type === "tv" ? e : 0;
+      const dash = [...P.dashSources].sort(
+        (a, b) => (parseInt(b.resolution, 10) || 0) - (parseInt(a.resolution, 10) || 0)
+      )[0];
+      P.source = dash;
+      initDash(
+        P,
+        dashUrl(ctx.resolved.subject_id, se, ep, parseInt(dash.resolution, 10) || 0, fileFromUrl(dash.url))
+      );
+    } else if (P.mp4Sources.length) {
+      const mp4 = [...P.mp4Sources].sort(
+        (a, b) =>
+          (parseInt(b.resolution, 10) || 0) - (parseInt(a.resolution, 10) || 0) ||
+          (isH264(a.codec) ? -1 : 1) - (isH264(b.codec) ? -1 : 1)
+      )[0];
+      P.engine = "src";
+      P.source = mp4;
+      P.levels = [...new Set(P.mp4Sources.map((src) => parseInt(src.resolution, 10) || 0).filter(Boolean))]
+        .sort((a, b) => b - a)
+        .map((h) => ({ index: 0, height: h, bitrate: 0 }));
+      initSrc(P);
+    } else if (P.hlsSources.length && (hasHlsJs || nativeHls)) {
+      P.engine = "hls";
+      const se = x.type === "tv" ? s : 0,
+        ep = x.type === "tv" ? e : 0;
+      initHls(
+        P,
+        ABSUrl("dash") + `/${encodeURIComponent(ctx.resolved.subject_id)}/${se}/${ep}/master.m3u8`
+      );
+    } else if (P.dashSources.length) {
+      P.engine = "dash";
+      P.source = P.dashSources[0];
+      setProvisionalDash(P);
+      engineFail(P, hevcCopy(P.source));
+    } else {
+      engineFail(P, "No playable stream was returned for this title.");
+    }
+  }
+
+  renderQualityMenu();
+  if (tv) {
+    loadEpisodes(s).then((list) => {
+      if (!P || P.x !== x || P.episodeSeason !== s) return;
+      P.episodes = list;
+      if (pEl("pEps")?.classList.contains("on") && P.episodeTab === "eps") renderEps();
+      fillNextPopup();
+    });
+    loadEpisodesForSeasons(x);
+  }
+  wake();
 }
 
-/* playback controls */
-function togglePlay() {
-  if (!P.v.src) return;
-  if (P.v.paused) P.v.play().catch(() => {});
-  else P.v.pause();
-  wakeUi();
-}
-function skip(n) {
-  if (!P.v.duration) return;
-  P.v.currentTime = Math.min(P.v.duration || 1e9, Math.max(0, P.v.currentTime + n));
-  syncTime();
-}
-function toggleFullscreen() {
-  if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
-  else P.el.requestFullscreen?.().catch(() => {});
+function ABSUrl(kind) {
+  return kind === "dash" ? `${API_BASE}/dash` : `${API_BASE}/${kind}`;
 }
 
-P.v.addEventListener("click", () => {
-  if (ctxLongFired) {
-    ctxLongFired = false;
+function setProvisionalDash(P) {
+  const res = [];
+  for (const s of P.dashSources || []) {
+    const n = parseInt(s.resolution, 10) || 0;
+    if (n && !res.includes(n)) res.push(n);
+  }
+  P.levels = res.sort((a, b) => b - a).map((h, i) => ({ index: i, height: h, bitrate: 0, provisional: true }));
+}
+
+/* ========== engines ========== */
+function initSrc(P) {
+  const v = P.v;
+  const src = P.source || {};
+  const x = P.x;
+  const se = x.type === "tv" ? P.s : 0,
+    ep = x.type === "tv" ? P.e : 0;
+  if (!P.manualSrc && P.ctx && src.kind === "mp4" && src.resolution !== "Auto") {
+    v.src = watchUrl(
+      P.ctx.resolved.subject_id,
+      P.ctx.resolved.detail_path,
+      se,
+      ep,
+      parseInt(src.resolution, 10) || 0
+    );
+  } else if (!P.manualSrc && P.ctx && src.kind === "mp4") {
+    v.src = watchUrl(P.ctx.resolved.subject_id, P.ctx.resolved.detail_path, se, ep, 0);
+  } else {
+    v.src = src.url;
+  }
+  v.playbackRate = +pEl("pSpeedR").value || 1;
+  if (!P.resumePaused) v.play().catch(() => {});
+}
+
+function initHls(P, url) {
+  const v = P.v;
+  const Hls = window.Hls;
+  if (Hls && Hls.isSupported()) {
+    const hls = new Hls({
+      enableWorker: true,
+      lowLatencyMode: false,
+      backBufferLength: 60,
+      maxBufferLength: 30,
+      maxMaxBufferLength: 120,
+      startLevel: -1,
+      manifestLoadingMaxRetry: 3,
+      manifestLoadingRetryDelay: 500,
+      fragLoadingMaxRetry: 4,
+      fragLoadingRetryDelay: 500,
+      levelLoadingMaxRetry: 3,
+      capLevelToPlayerSize: false,
+    });
+    P.hls = hls;
+    let recovered = 0;
+    hls.on(Hls.Events.MEDIA_ATTACHED, () => {
+      if (P.hls !== hls) return;
+      hls.loadSource(url);
+    });
+    hls.on(Hls.Events.MANIFEST_PARSED, () => {
+      if (!P || P.hls !== hls) return;
+      P.levels = (hls.levels || []).map((l, i) => ({
+        index: i,
+        height: l.height || Math.round(((l.width || 0) * 9) / 16) || 0,
+        bitrate: l.bitrate || 0,
+      }));
+      P.levels.sort((a, b) => b.height - a.height || b.bitrate - a.bitrate);
+      renderQualityMenu();
+      if (P.quality !== "auto") applyQuality(P.quality, true);
+      v.playbackRate = +pEl("pSpeedR").value || 1;
+      if (!P.resumePaused) v.play().catch(() => {});
+    });
+    hls.on(Hls.Events.LEVEL_SWITCHED, () => updateQualityBadge());
+    hls.on(Hls.Events.ERROR, (_, d) => {
+      if (!P || P.hls !== hls) return;
+      if (!d.fatal) return;
+      if (d.type === Hls.ErrorTypes.NETWORK_ERROR && recovered < 2) {
+        recovered++;
+        try {
+          hls.startLoad();
+          return;
+        } catch (e) {}
+      }
+      if (d.type === Hls.ErrorTypes.MEDIA_ERROR && recovered < 2) {
+        recovered++;
+        try {
+          hls.recoverMediaError();
+          return;
+        } catch (e) {}
+      }
+      engineFail(P, "The HLS stream could not be loaded. Try another quality.");
+    });
+    hls.attachMedia(v);
     return;
   }
-  if (P.empty.classList.contains("on")) return;
-  if (ctxOpen()) {
-    closeCtx();
+  // Native HLS (Safari / iOS)
+  v.src = url;
+  v.playbackRate = +pEl("pSpeedR").value || 1;
+  if (!P.resumePaused) v.play().catch(() => {});
+}
+
+async function initDash(P, url) {
+  const v = P.v;
+  if (!window.dashjs) {
+    engineFail(P, "DASH playback is not available in this browser.");
     return;
   }
-  if (anyPop()) {
-    closePops();
+  const player = window.dashjs.MediaPlayer().create();
+  P.dash = player;
+  try {
+    player.updateSettings({
+      streaming: {
+        abr: {
+          initialBitrate: { audio: -1, video: -1 },
+          autoSwitchBitrate: { audio: true, video: true },
+        },
+        buffer: {
+          fastSwitchEnabled: true,
+          initialBufferLevel: 4,
+          stableBufferTime: 20,
+          bufferTimeAtTopQuality: 20,
+          bufferTimeAtTopQualityLongForm: 30,
+        },
+        retryAttempts: { MPD: 2, MediaSegment: 3, InitializationSegment: 2 },
+      },
+      debug: { logLevel: 3 },
+    });
+  } catch (e) {}
+  let cleanup = null;
+  try {
+    if (window.HevcDash && window.HevcDash.attachHevcSupport) {
+      const base = new URL("vendor/hevc/", location.href).href;
+      cleanup = await window.HevcDash.attachHevcSupport(player, {
+        workerUrl: base + "transcode-worker.js",
+        wasmUrl: base + "hevc-decode.js",
+        wasmBinaryUrl: base + "hevc-decode.wasm",
+        poolSize: 2,
+        adaptiveCompute: true,
+        logLevel: "warn",
+      });
+    }
+  } catch (err) {
+    console.warn("HEVC support attach failed:", err);
+  }
+  if (!P || currentPlayer !== P || P.dash !== player) {
+    try {
+      cleanup?.();
+    } catch (e) {}
     return;
   }
-  togglePlay();
-});
-P.el.addEventListener("click", (e) => {
-  if (e.target !== P.el && e.target !== P.ui) return;
-  if (P.empty.classList.contains("on")) return;
-  if (ctxOpen()) {
-    closeCtx();
-    return;
-  }
-  if (anyPop()) {
-    closePops();
-    return;
-  }
-  togglePlay();
-});
-P.v.addEventListener("play", () => {
-  setPlayIcon();
-  wakeUi();
-  refreshPause();
-});
-P.v.addEventListener("pause", () => {
-  setPlayIcon();
-  P.ui.classList.remove("hide");
-  clearTimeout(P.hideTimer);
-  refreshPause();
-});
-P.v.addEventListener("error", () => {
-  if (!P.v.src || !P.open) return;
-  showErrorPanel("Playback failed", "The stream was interrupted or that quality is unavailable. Try another quality or reload.", {
-    retry: () => openPlayer(P.ctx.slug, new URLSearchParams({ se: String(P.ctx.se), ep: String(P.ctx.ep) })),
+  P.hevcCleanup = cleanup;
+  player.on(window.dashjs.MediaPlayer.events.STREAM_INITIALIZED, () => {
+    if (!P || P.dash !== player) return;
+    const infos = player.getBitrateInfoListFor("video") || [];
+    P.levels = infos
+      .map((b) => ({
+        index: b.qualityIndex != null ? b.qualityIndex : infos.indexOf(b),
+        height: b.height || Math.round(((b.width || 0) * 9) / 16) || 0,
+        bitrate: b.bitrate || 0,
+      }))
+      .filter((l) => l.height || l.bitrate)
+      .sort((a, b) => b.height - a.height || b.bitrate - a.bitrate);
+    renderQualityMenu();
+    if (P.quality !== "auto") applyQuality(P.quality, true);
+    P.seeked = false;
+    if (P.start > 1) {
+      try {
+        player.seek(P.start);
+        P.seeked = true;
+      } catch (e) {}
+    }
+    v.playbackRate = +pEl("pSpeedR").value || 1;
+    if (!P.resumePaused) v.play().catch(() => {});
   });
-});
-P.playBtn.addEventListener("click", togglePlay);
-P.rw.addEventListener("click", () => skip(-10));
-P.fw.addEventListener("click", () => skip(10));
-P.backBtn.addEventListener("click", () => {
-  if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
-  location.hash = P.ctx?.backHref || "#/";
-});
-P.matchBtn.addEventListener("click", () => {
-  if (!P.matches.length || !P.ctx) return;
-  const rows = P.matches
+  player.on(window.dashjs.MediaPlayer.events.ERROR, (ev) => {
+    if (!P || P.dash !== player) return;
+    const err = ev?.error || {};
+    console.warn("DASH error:", err.code, err.message, err);
+    if (P.started && err.code !== 27) return;
+    engineFail(P, hevcCopy(P.source, err.message));
+  });
+  player.initialize(v, url, true);
+}
+
+function hevcCopy(source, detail) {
+  const codec = source?.codec || "";
+  if (isHevc(codec) || /hevc|h265|hvc1|hev1/i.test(String(detail || ""))) {
+    return "This title is encoded in H.265/HEVC. This browser can't decode H.265 natively and the built-in HEVC transcoder could not run here. Try Chrome or Edge on desktop, or a device with native HEVC support.";
+  }
+  return "The stream could not be loaded. Try another quality or title.";
+}
+
+function engineFail(P, msg) {
+  if (!P || currentPlayer !== P) return;
+  const x = P.x,
+    label = P.label,
+    s = P.s,
+    e = P.e;
+  keep();
+  P = null;
+  failPlay(x, s, e, label, { message: msg });
+}
+// engine events fire async; engineFail only aborts the active player instance.
+
+function keep() {
+  if (!P || !P.v) return;
+  const { x, v, s, e, label } = P;
+  if (!v.duration || !isFinite(v.duration) || v.currentTime < 1) return;
+  if (v.currentTime > v.duration - 30) delete me().progress[x.key];
+  else
+    me().progress[x.key] = {
+      item: slim(x),
+      pos: v.currentTime,
+      dur: v.duration,
+      season: x.type === "tv" ? s : undefined,
+      episode: x.type === "tv" ? e : undefined,
+      label,
+      at: Date.now(),
+    };
+  save();
+}
+function closePlayer() {
+  const v = P && P.v;
+  const was = $("#player").classList.contains("on");
+  if (v) {
+    try {
+      v.pause();
+    } catch (e) {}
+  }
+  keep();
+  teardownEngines();
+  if (was) closePops();
+  P = null;
+  currentPlayer = null;
+  playNo++;
+  const el = $("#player");
+  el.classList.remove("on");
+  el.classList.remove("yt");
+  el.innerHTML = "";
+  return was;
+}
+addEventListener("pagehide", keep);
+
+/* ========== quality ========== */
+function updateQualityBadge() {
+  const badge = pEl("pQBadge");
+  if (!badge || !P) return;
+  const h = (P.v && P.v.videoHeight) || 0;
+  const txt = h ? `${h}p` : P.quality === "auto" ? "Auto" : `${P.quality}p`;
+  if (badge.textContent !== txt) badge.textContent = txt;
+}
+
+function renderQualityMenu() {
+  if (!P) return;
+  const list = pEl("pQList");
+  if (!list) return;
+  const rows = [];
+  const heights = [
+    ...new Set(
+      (P.levels || [])
+        .filter((l) => !l.provisional || P.engine === "src" || P.engine === "hls")
+        .map((l) => l.height)
+        .filter(Boolean)
+    ),
+  ].sort((a, b) => b - a);
+  const active = String(P.quality);
+  rows.push({ value: "auto", label: "Auto", small: "Adaptive", sel: active === "auto" });
+  if (P.engine === "dash" && !(P.levels || []).some((l) => !l.provisional)) {
+    rows.push({ value: "", label: "Loading qualities…", small: "", sel: false, disabled: true });
+  } else if (P.engine === "src" && !P.ctx && P.manualSrc) {
+    rows.push({ value: "", label: "Original file", small: "", sel: true, disabled: true });
+  } else {
+    for (const h of heights) {
+      const best = (P.levels || [])
+        .filter((l) => l.height === h)
+        .sort((a, b) => (b.bitrate || 0) - (a.bitrate || 0))[0];
+      const small =
+        best && best.bitrate && !best.provisional ? `${(best.bitrate / 1e6).toFixed(1)} Mbps` : "";
+      rows.push({ value: String(h), label: `${h}p`, small, sel: active === String(h) });
+    }
+  }
+  list.innerHTML = rows
     .map(
-      (m) => `<button class="match-item" data-slug="${esc(m.slug)}">
-        <span>${esc(m.name)}</span>
-        <span class="match-meta">${esc([m.year, m.type === "tv" ? "Series" : m.type === "movie" ? "Movie" : ""].filter(Boolean).join(" · "))}</span>
-      </button>`
+      (r, i) =>
+        `<div class="qrow${r.sel ? " sel" : ""}" data-quality="${esc(r.value)}" data-i="${i}" role="button" tabindex="0"${r.disabled ? ' style="cursor:default;opacity:.75"' : ""}>${esc(r.label)}<small>${esc(r.small)}</small></div>`
     )
     .join("");
-  P.spinner.style.display = "none";
-  P.msg.innerHTML = `<b>Change match</b>Current: ${esc(P.ctx.matchName || P.ctx.title)}`;
-  P.extra.innerHTML = `<div class="match-list">${rows}</div>
-    <div class="empty-actions"><button class="btn btn-ghost" id="emptyBack">Cancel</button></div>`;
-  P.empty.classList.add("on");
-  P.extra.querySelectorAll(".match-item").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      hideEmpty();
-      goWatch(P.ctx.slug, P.ctx.se, P.ctx.ep, btn.dataset.slug);
+  list.querySelectorAll(".qrow").forEach((row) => {
+    if (row.dataset.quality === "" || row.dataset.quality == null) return;
+    const go = () => {
+      applyQuality(row.dataset.quality);
+      closePops();
+    };
+    row.onclick = go;
+    row.onkeydown = (ev) => {
+      if (ev.key === "Enter") go();
+    };
+  });
+  if (P.engine === "hls" && P.source === null && P.levels.length && P.levels.every((l) => l.provisional)) {
+    updateQualityBadge();
+  }
+}
+
+function applyQuality(val, silent) {
+  if (!P) return;
+  const want = val === "auto" ? "auto" : parseInt(val, 10) || "auto";
+  P.quality = want;
+  if (P.engine === "hls") {
+    if (P.hls) {
+      if (want === "auto") P.hls.currentLevel = -1;
+      else {
+        const exact = (P.levels || []).filter((l) => l.height === want).sort((a, b) => b.bitrate - a.bitrate)[0];
+        const lower = (P.levels || [])
+          .filter((l) => l.height && l.height <= want)
+          .sort((a, b) => b.height - a.height || b.bitrate - a.bitrate)[0];
+        const pick = exact || lower || (P.levels || []).slice().sort((a, b) => a.height - b.height)[0];
+        if (pick) {
+          if (pick.height && pick.height !== want) P.quality = String(pick.height);
+          P.hls.currentLevel = pick.index;
+        }
+      }
+    }
+  } else if (P.engine === "dash") {
+    if (P.dash) {
+      if (want === "auto") {
+        try {
+          P.dash.setQualityFor("video", -1);
+        } catch (e) {}
+      } else {
+        const exact = (P.levels || []).filter((l) => l.height === want).sort((a, b) => b.bitrate - a.bitrate)[0];
+        const lower = (P.levels || [])
+          .filter((l) => l.height && l.height <= want)
+          .sort((a, b) => b.height - a.height || b.bitrate - a.bitrate)[0];
+        const pick = exact || lower || (P.levels || []).slice().sort((a, b) => a.height - b.height)[0];
+        if (pick) {
+          if (pick.height && pick.height !== want) P.quality = String(pick.height);
+          try {
+            P.dash.setQualityFor("video", pick.index);
+          } catch (e) {}
+        }
+      }
+    }
+  } else if (P.engine === "src" && P.ctx) {
+    const v = P.v;
+    const at = v.currentTime || 0;
+    const wasPaused = v.paused;
+    const x = P.x;
+    const se = x.type === "tv" ? P.s : 0,
+      ep = x.type === "tv" ? P.e : 0;
+    P.start = at > 1 ? at : 0;
+    P.seeked = false;
+    v.src = watchUrl(P.ctx.resolved.subject_id, P.ctx.resolved.detail_path, se, ep, want === "auto" ? 0 : want);
+    v.load();
+    v.playbackRate = +pEl("pSpeedR").value || 1;
+    if (!wasPaused) v.play().catch(() => {});
+  }
+  renderQualityMenu();
+  if (!silent) pvToast(want === "auto" ? "Auto quality" : `${want}p`);
+}
+
+/* ========== episodes / next ========== */
+function loadEpisodes(season) {
+  if (!P) return Promise.resolve([]);
+  const x = P.x;
+  const key = `${x.id}:${season}`;
+  if (!epCache.has(key)) {
+    const job = tmdb(`/tv/${x.id}/season/${season}`)
+      .then((d) => d.episodes || [])
+      .catch(() => []);
+    epCache.set(key, job);
+  }
+  return epCache.get(key);
+}
+function loadEpisodesForSeasons(x) {
+  for (const sn of x.seasons || []) {
+    const key = `${x.id}:${sn.season_number}`;
+    if (!epCache.has(key)) {
+      epCache.set(
+        key,
+        tmdb(`/tv/${x.id}/season/${sn.season_number}`)
+          .then((d) => d.episodes || [])
+          .catch(() => [])
+      );
+    }
+  }
+}
+function nextEpInfo() {
+  if (!P || P.x.type !== "tv") return null;
+  const eps = P.episodes || [];
+  const idx = eps.findIndex((ep) => (ep.episode_number || 0) === P.e);
+  if (idx >= 0 && idx < eps.length - 1) {
+    const n = eps[idx + 1];
+    return {
+      season: P.s,
+      ep: n.episode_number,
+      name: n.name || `Episode ${n.episode_number}`,
+      overview: n.overview || "",
+      still: n.still_path || "",
+      runtime: n.runtime,
+      air: n.air_date,
+      vote: n.vote_average,
+    };
+  }
+  const seasons = P.x.seasons || [];
+  const si = seasons.findIndex((sn) => sn.season_number === P.s);
+  if (si >= 0 && si < seasons.length - 1) {
+    const ns = seasons[si + 1].season_number;
+    const cached = epCache.get(`${P.x.id}:${ns}`);
+    if (cached && cached.__list && cached.__list.length) {
+      const n = cached.__list[0];
+      return {
+        season: ns,
+        ep: n.episode_number || 1,
+        name: n.name || `Episode ${n.episode_number || 1}`,
+        overview: n.overview || "",
+        still: n.still_path || "",
+        runtime: n.runtime,
+        air: n.air_date,
+        vote: n.vote_average,
+      };
+    }
+    return { season: ns, ep: 1, name: `Season ${ns} Episode 1`, overview: "", still: "" };
+  }
+  return null;
+}
+function fillNextPopup() {
+  if (!P || P.x.type !== "tv") return;
+  const h = pEl("pNhc");
+  if (!h) return;
+  const nx = nextEpInfo();
+  if (!nx) {
+    h.innerHTML =
+      '<div class="nhi" style="padding-top:18px"><div class="nht">You’re up to date</div><div class="nhd">This is the last episode of the season.</div></div>';
+    h.onclick = null;
+    return;
+  }
+  const thumb = nx.still ? `url(${IMG}w500${nx.still}), ` : "";
+  const year = (nx.air || "").slice(0, 4) || P.x.year || "";
+  h.innerHTML =
+    `<div class="nhb" style="background-image:${thumb}linear-gradient(150deg,#333,#111)"><span class="lab">NEXT EPISODE</span><span class="pl"><svg viewBox="0 0 24 24"><path d="M6 4l14 8-14 8z"/></svg></span><span class="n">S${nx.season} E${nx.ep}</span></div>` +
+    `<div class="nhi"><div class="nht">S${nx.season} E${nx.ep} · ${esc(nx.name)}</div><div class="nhm"><span>${esc(P.x.age || "13+")}</span>${nx.runtime ? `<span>${hm(nx.runtime)}</span>` : ""}<span>${esc(String(year))}</span></div><div class="nhd">${esc(nx.overview)}</div></div>`;
+  h.onclick = () => playEpisode(nx.season, nx.ep);
+}
+function fillNH() {
+  if (!P || P.x.type !== "tv") return;
+  if (!P.episodes || !P.episodes.length) {
+    loadEpisodes(P.s).then((list) => {
+      if (!P) return;
+      P.episodes = list;
+      fillNextPopup();
     });
-  });
-  $("#emptyBack")?.addEventListener("click", () => hideEmpty());
-  requestAnimationFrame(() => focusEl(P.extra.querySelector(".match-item") || $("#emptyBack")));
-});
-
-P.volR.addEventListener("input", () => {
-  P.v.volume = Number(P.volR.value);
-  P.v.muted = P.v.volume === 0;
-  setMuteIcon();
-  LS.write(LS.prefs, { ...LS.read(LS.prefs, {}), volume: P.v.volume });
-});
-P.mute.addEventListener("click", () => {
-  P.v.muted = !P.v.muted;
-  setMuteIcon();
-});
-P.fsBtn.addEventListener("click", toggleFullscreen);
-$("#reportBtn").addEventListener("click", () => {
-  const t = P.ctx?.title || "this title";
-  pToast(`Reported · ${t}. We'll check the stream.`);
-});
-$("#loadSub").addEventListener("click", () => $("#subFile").click());
-$("#subFile").addEventListener("change", async (e) => {
-  const file = e.target.files?.[0];
-  e.target.value = "";
-  if (!file) return;
-  try {
-    const raw = await file.text();
-    const vtt = toVtt(raw);
-    if (!vtt.trim()) throw new Error("empty file");
-    const code = `local-${Date.now()}`;
-    P.subtitles = P.subtitles.filter((s) => !String(s.code || "").startsWith("local-"));
-    P.subtitles.push({ code, language: file.name.replace(/\.[^.]+$/, ""), local: true, vtt });
-    P.subCode = code;
-    buildTracks();
-    P.trkPop.classList.add("on");
-    await applySubtitle(code);
-  } catch (err) {
-    pToast(`Couldn't load subtitles: ${err.message}`);
-  }
-});
-
-function toVtt(text) {
-  let s = String(text || "").replace(/^\uFEFF/, "").replace(/\r\n?/g, "\n");
-  if (/^\s*WEBVTT/.test(s)) return s;
-  s = s.replace(/(\d{1,2}:\d{2}(?::\d{2})?)[,.](\d{3})/g, (m, t, ms) => {
-    const parts = t.split(":");
-    if (parts.length === 2) parts.unshift("0");
-    return `${parts[0].padStart(2, "0")}:${parts[1]}:${parts[2]}.${ms}`;
-  });
-  return "WEBVTT\n\n" + s.trim() + "\n";
-}
-
-/* seek bar */
-const seekFromEvent = (ev) => {
-  const rect = P.bar.getBoundingClientRect();
-  const x = (ev.touches ? ev.touches[0].clientX : ev.clientX) - rect.left;
-  const ratio = Math.min(1, Math.max(0, x / rect.width));
-  if (P.v.duration) P.v.currentTime = ratio * P.v.duration;
-};
-let dragging = false;
-P.bar.addEventListener("pointerdown", (e) => {
-  if (!P.v.duration) return;
-  dragging = true;
-  try {
-    P.bar.setPointerCapture(e.pointerId);
-  } catch {}
-  seekFromEvent(e);
-});
-P.bar.addEventListener("pointermove", (e) => {
-  if (dragging) seekFromEvent(e);
-});
-P.bar.addEventListener("pointerup", () => (dragging = false));
-P.bar.addEventListener("pointercancel", () => (dragging = false));
-
-/* time text + fill */
-function syncTime() {
-  const d = P.v.duration || 0;
-  const t = P.v.currentTime || 0;
-  P.fill.style.width = `${d ? (t / d) * 100 : 0}%`;
-  P.time.textContent = d ? `-${fmtTime(d - t)}` : "0:00";
-}
-P.v.addEventListener("timeupdate", () => {
-  const d = P.v.duration || 0;
-  const t = P.v.currentTime || 0;
-  syncTime();
-  if (P.ctx?.next && d && d - t < 35 && d - t > 0 && !P.epsPop.classList.contains("on") && !P.trkPop.classList.contains("on")) {
-    showNextCard();
-  } else if (P.nextPop.classList.contains("on") && (!d || d - t >= 35)) {
-    hideNextCard();
-  }
-});
-P.v.addEventListener("ended", () => {
-  setPlayIcon();
-  if (P.ctx?.next) showNextCard();
-});
-
-/* next episode card */
-function showNextCard() {
-  const nx = P.ctx?.next;
-  if (!nx) return;
-  P.nextTxt.innerHTML = `<b>${esc(nx.label || `S${nx.se} E${nx.ep}`)}</b><small>${esc(nx.name || "")}</small>`;
-  P.nextPop.classList.add("on");
-  wakeUi();
-  focusEl(P.nextIn);
-}
-function hideNextCard() {
-  P.nextPop.classList.remove("on");
-}
-P.nextIn.addEventListener("click", () => {
-  const nx = P.ctx?.next;
-  if (nx) goWatch(P.ctx.slug, nx.se, nx.ep);
-});
-let nextHoldTimer = null;
-let nextHeld = false;
-const cancelNextHold = () => {
-  clearTimeout(nextHoldTimer);
-  nextHoldTimer = null;
-};
-P.nextBtn.addEventListener("pointerdown", (e) => {
-  if (P.ctx?.type !== "tv") return;
-  if (e.button && e.button !== 0) return;
-  nextHeld = false;
-  cancelNextHold();
-  nextHoldTimer = setTimeout(() => {
-    nextHeld = true;
-    openEpisodes();
-  }, 420);
-});
-["pointerup", "pointerleave", "pointercancel"].forEach((t) => P.nextBtn.addEventListener(t, cancelNextHold));
-P.nextBtn.addEventListener("contextmenu", (e) => e.preventDefault());
-P.nextBtn.addEventListener("click", () => {
-  if (nextHeld) {
-    nextHeld = false;
-    cancelNextHold();
     return;
   }
-  const nx = P.ctx?.next;
-  if (nx) goWatch(P.ctx.slug, nx.se, nx.ep);
-  else if (P.ctx?.type === "tv") openEpisodes();
-  else pToast("Last episode");
-});
-
-/* episodes panel (Netflix-style thumbnail cards) */
-async function openEpisodes() {
-  if (!P.ctx) return;
-  closePops();
-  P.epsPop.classList.add("on");
-  P.epsTitle.textContent = "Episodes";
-  wakeUi();
-  refreshPause();
-  await drawEpisodes();
+  fillNextPopup();
 }
-P.epsBtn.addEventListener("click", () => {
-  const wasOpen = P.epsPop.classList.contains("on");
-  if (wasOpen) {
-    closePops();
+function showNext() {
+  if (!P) return;
+  const nx = nextEpInfo();
+  if (!nx) {
+    hideNext();
     return;
   }
-  openEpisodes();
-});
-P.epsClose.addEventListener("click", (e) => {
-  e.stopPropagation();
-  closePops();
-});
-
-function epCardHtml(e, curEp) {
-  const current = e.ep === curEp;
-  const label = current ? "Currently Playing" : e.ep === curEp + 1 ? "New Episode" : "";
-  return `<div class="ep-card ${current ? "cur" : ""}" data-ep="${e.ep}" tabindex="0" role="button">
-    <div class="ep-thumb">
-      ${e.still_url ? `<img loading="lazy" src="${esc(e.still_url)}" alt="" />` : `<div class="ep-thumb-fallback">${e.ep}</div>`}
-      ${label ? `<span class="ep-badge ${current ? "now" : ""}">${label}</span>` : ""}
-      ${current ? `<span class="ep-progress"><i></i></span>` : ""}
-    </div>
-    <b class="ep-name"><span class="ep-n">${e.ep}.</span> ${esc(e.name || `Episode ${e.ep}`)}</b>
-    ${e.runtime ? `<small class="ep-dur">${esc(`${e.runtime}m`)}</small>` : ""}
-    ${e.overview ? `<p class="ep-desc">${esc(e.overview)}</p>` : ""}
-  </div>`;
+  const year = (nx.air || "").slice(0, 4) || P.x.year || "";
+  const th = pEl("pNextTh");
+  if (th) th.style.backgroundImage = nx.still ? `url(${IMG}w300${nx.still})` : "";
+  const txt = pEl("pNextTxt");
+  if (txt)
+    txt.innerHTML = `<b>S${nx.season} E${nx.ep} · ${esc(nx.name)}</b><br>${esc(nx.overview || `Season ${nx.season}`)}<br><small>${esc(String(year))}${nx.runtime ? " · " + hm(nx.runtime) : ""}</small>`;
+  pEl("pNext")?.classList.add("on");
 }
-
-async function drawEpisodes() {
-  const ctx = P.ctx;
-  if (!ctx) return;
-  const list = P.epsList;
-  const seasonsBox = P.epsSeasons;
-  list.innerHTML = `<div class="ep-card ep-loading"><div class="ep-thumb"><div class="ep-thumb-fallback">…</div></div></div>`;
-  let eps = [];
-  try {
-    const data = await getSeason(ctx.id, ctx.se);
-    eps = (data.episodes || []).map((e) => ({
-      ep: e.ep,
-      name: e.name,
-      overview: e.overview || "",
-      still_url: e.still_url || null,
-      runtime: e.runtime || null,
-    }));
-  } catch {
-    const count =
-      ctx.seasons?.find((s) => s.season === ctx.se)?.episode_count ||
-      ctx.info?.seasons?.find((s) => s.season === ctx.se)?.episode_count ||
-      1;
-    eps = Array.from({ length: count }, (_, i) => ({
-      ep: i + 1,
-      name: `Episode ${i + 1}`,
-      overview: "",
-      still_url: null,
-      runtime: null,
-    }));
-  }
-  if (P.ctx !== ctx) return;
-  const cur = eps.find((e) => e.ep === ctx.ep);
-  if (cur) {
-    ctx.epInfo = cur;
-    setPauseDetails();
-    refreshPause();
-  }
-
-  if (seasonsBox) {
-    if (ctx.seasonList?.length > 1) {
-      seasonsBox.innerHTML = ctx.seasonList
+function hideNext() {
+  pEl("pNext")?.classList.remove("on");
+}
+function playEpisode(season, ep) {
+  if (!P) return;
+  const x = P.x;
+  keep();
+  closePops();
+  play(x.type, x.id, season, ep);
+}
+function renderEps() {
+  if (!P) return;
+  const list = pEl("pEpsList");
+  if (!list) return;
+  const x = P.x;
+  const epsTab = P.episodeTab || "eps";
+  pEl("pTEps")?.classList.toggle("on", epsTab === "eps");
+  pEl("pLike")?.classList.toggle("on", epsTab === "like");
+  const sel = pEl("pSeasonSel");
+  if (sel) {
+    const seasons = x.seasons || [];
+    if (epsTab === "eps" && seasons.length > 1) {
+      sel.classList.add("on");
+      sel.innerHTML = seasons
         .map(
-          (s) =>
-            `<button class="ep-season ${s.season === ctx.se ? "on" : ""}" tabindex="0" role="button" data-se="${s.season}">Season ${s.season}</button>`
+          (sn) =>
+            `<option value="${sn.season_number}" ${sn.season_number === P.episodeSeason ? "selected" : ""}>Season ${sn.season_number}</option>`
         )
         .join("");
-      seasonsBox.hidden = false;
-      seasonsBox.querySelectorAll(".ep-season").forEach((b) =>
-        b.addEventListener("click", () => {
-          goWatch(ctx.slug, Number(b.dataset.se), 1);
-        })
-      );
     } else {
-      seasonsBox.innerHTML = "";
-      seasonsBox.hidden = true;
+      sel.classList.remove("on");
     }
   }
-  list.innerHTML = eps.map((e) => epCardHtml(e, ctx.ep)).join("");
-  list.querySelectorAll(".ep-card[data-ep]").forEach((el) =>
-    el.addEventListener("click", () => {
-      goWatch(ctx.slug, ctx.se, Number(el.dataset.ep));
-    })
-  );
-  if (P.epsPop.classList.contains("on")) {
-    const focusCard = list.querySelector(".ep-card.cur") || list.querySelector(".ep-card[data-ep]");
-    if (focusCard) {
-      focusEl(focusCard);
-      focusCard.scrollIntoView({ block: "nearest", inline: "center", behavior: "smooth" });
+  if (epsTab === "like") {
+    const rec = uniq([...items(x.d?.recommendations || {}, x.type), ...items(x.d?.similar || {}, x.type)])
+      .filter((c) => c.key !== x.key)
+      .slice(0, 14);
+    if (!rec.length) {
+      list.innerHTML = '<div class="ep-load">Nothing to suggest yet.</div>';
+      return;
     }
+    list.innerHTML = rec
+      .map((c) => {
+        const bg = c.backdrop || c.poster;
+        const img = bg ? `url(${IMG}${c.backdrop ? "w780" : "w500"}${bg})` : "linear-gradient(150deg,#333,#111)";
+        return `<div class="ec" data-like="${c.type}/${c.id}"><div class="eth" style="background-image:${img}"><span class="ei"><svg viewBox="0 0 24 24"><path d="M6 4l14 8-14 8z"/></svg></span></div><div class="et">${esc(c.title)}</div><div class="em"><span>${esc(String(c.year || ""))}</span><span>${c.type === "tv" ? "Series" : "Movie"}</span>${c.vote ? `<span>★ ${esc(String(c.vote))}</span>` : ""}</div><div class="ed">${esc(c.overview || "")}</div></div>`;
+      })
+      .join("");
+    list.querySelectorAll("[data-like]").forEach((card) => {
+      card.onclick = () => {
+        const [type, id] = card.dataset.like.split("/");
+        const target = known.get(`${type}:${id}`) || card;
+        play(type, id);
+      };
+    });
+    return;
   }
+
+  // Episodes tab
+  const wantSeason = P.episodeSeason || P.s;
+  const cached = epCache.get(`${x.id}:${wantSeason}`);
+  if (!cached) {
+    list.innerHTML = '<div class="ep-load">Loading episodes…</div>';
+    loadEpisodes(wantSeason).then((epList) => {
+      if (!P || P.x !== x) return;
+      if (P.episodeSeason === wantSeason) P.episodes = epList;
+      if (P.episodeTab === "eps" && pEl("pEps")?.classList.contains("on")) renderEps();
+      if (P.episodeSeason === P.s) fillNextPopup();
+    });
+    return;
+  }
+  cached.then((epList) => {
+    if (!P || P.x !== x || P.episodeSeason !== wantSeason || P.episodeTab !== "eps") return;
+    if (P.episodeSeason === P.s) P.episodes = epList;
+    const curProg = me().progress[x.key];
+    list.innerHTML = epList
+      .map((ep) => {
+        const n = ep.episode_number || 1;
+        const on = wantSeason === P.s && n === P.e;
+        const pr =
+          curProg && curProg.season === wantSeason && curProg.episode === n && curProg.dur
+            ? Math.min(100, Math.round((curProg.pos / curProg.dur) * 100))
+            : 0;
+        const thumb = ep.still_path ? `url(${IMG}w500${ep.still_path}), ` : "";
+        const year = (ep.air_date || "").slice(0, 4) || x.year || "";
+        const meta = [];
+        if (ep.vote_average) meta.push(`★ ${Number(ep.vote_average).toFixed(1)}`);
+        if (ep.runtime) meta.push(hm(ep.runtime));
+        if (year) meta.push(String(year));
+        return `<div class="ec" data-ep="${n}"><div class="eth" style="background-image:${thumb}linear-gradient(150deg,#2a2a2a,#101010)"><span class="dots">&bull;<br>&bull;<br>&bull;</span><span class="n">${n}</span><span class="ei">${on ? '<svg class="eq" viewBox="0 0 24 24"><rect x="4" y="6" width="3" height="14"/><rect x="9" y="3" width="3" height="17"/><rect x="14" y="8" width="3" height="12"/><rect x="19" y="11" width="3" height="9"/></svg>' : '<svg viewBox="0 0 24 24"><path d="M6 4l14 8-14 8z"/></svg>'}</span>${pr ? `<span class="pbar"><i style="width:${pr}%"></i></span>` : ""}</div><div class="et">${n}. ${esc(ep.name || "Episode " + n)}</div><div class="em"><span>${esc(x.age || "13+")}</span>${meta.map((m) => `<span>${esc(m)}</span>`).join("")}</div><div class="ed">${esc(ep.overview || "")}</div></div>`;
+      })
+      .join("");
+    list.querySelectorAll("[data-ep]").forEach((card) => {
+      card.onclick = () => {
+        const n = +card.dataset.ep;
+        if (wantSeason === P.s && n === P.e) {
+          closePops();
+          return;
+        }
+        playEpisode(wantSeason, n);
+      };
+    });
+  });
 }
 
-/* speed popup */
-P.spdBtn.addEventListener("click", () => togglePop("speed"));
-P.speedR.addEventListener("input", () => {
-  P.speed = Number(P.speedR.value);
-  P.v.playbackRate = P.speed;
-  P.speedV.textContent = `${P.speed}x`;
-});
-
-/* tracks popup: quality / audio / subtitles */
-P.trkBtn.addEventListener("click", () => {
+/* ========== audio / subtitles ========== */
+async function switchAudio(track) {
+  if (!P || !P.v || !P.ctx || P.manualSrc) return;
+  const P0 = P;
+  const v0 = P0.v;
+  const newId = String(track.subject_id || "");
+  const curId = String(P0.audioId || P0.ctx?.resolved?.subject_id || "");
+  if (!newId || newId === curId || P0.audioSwitching) return;
+  const at = v0.currentTime || 0;
+  const wasPaused = v0.paused;
+  const showing = [...(v0.textTracks || [])].find(
+    (t) => t.mode === "showing" && (t.kind === "subtitles" || t.kind === "captions")
+  );
+  const opts = {
+    quality: P0.quality,
+    speed: +pEl("pSpeedR")?.value || v0.playbackRate || 1,
+    volume: v0.volume,
+    muted: v0.muted,
+    paused: wasPaused,
+    subtitle: showing ? { label: showing.label || "", code: showing.language || "" } : null,
+  };
+  P0.audioSwitching = newId;
   buildTracks();
-  togglePop("tracks");
-});
-
-function mkOpt(list, label, hint, selected, onClick) {
-  const d = document.createElement("div");
-  d.className = "opt" + (selected ? " sel" : "");
-  d.tabIndex = 0;
-  d.setAttribute("role", "button");
-  d.innerHTML = `<span>${esc(label)}</span>${hint ? `<small>${esc(hint)}</small>` : ""}`;
-  d.addEventListener("click", onClick);
-  list.appendChild(d);
+  closePops();
+  pvToast("Switching audio…");
+  try {
+    const x = P0.x,
+      s = P0.s,
+      e = P0.e,
+      label = P0.label;
+    const se = x.type === "tv" ? s : 0,
+      ep = x.type === "tv" ? e : 0;
+    const q = new URLSearchParams({ detail_path: newId, se: String(se), ep: String(ep) });
+    const sr = await fetch(`${API_BASE}/api/stream/${encodeURIComponent(newId)}?${q.toString()}`);
+    const data = await sr.json().catch(() => ({}));
+    if (!P || P !== P0) return;
+    const sources = (data.sources || []).filter((src) => src && src.url);
+    if (!sr.ok || !sources.length) {
+      P0.audioSwitching = null;
+      pvToast("That audio version isn't available for this episode.");
+      buildTracks();
+      return;
+    }
+    audioPrefs.set(x.key, { subject_id: newId, language: track.language || "" });
+    const resolved = {
+      ...(P0.ctx?.resolved || {}),
+      subject_id: newId,
+      detail_path: newId,
+    };
+    playerOpen(x, s, e, label, at, null, { resolved, data, sources }, opts);
+    pvToast(`Audio: ${track.language || "selected"}`);
+  } catch (err) {
+    if (P === P0) {
+      P0.audioSwitching = null;
+      pvToast("Couldn't switch audio. Try again.");
+      buildTracks();
+    }
+  }
 }
 
 function buildTracks() {
-  const Q = P.qualityList;
-  const A = P.audioList;
-  const S = P.subList;
-  const cols = [Q, A, S];
-  const activeCol = cols.findIndex((c) => c.contains(document.activeElement));
-  Q.innerHTML = A.innerHTML = S.innerHTML = "";
-
-  // Quality: Auto (best available) + every resolution the CDN returned
-  const resMap = new Map();
-  for (const s of P.sources) {
-    const r = parseInt(s.resolution, 10);
-    if (!r) continue;
-    const prev = resMap.get(r);
-    if (!prev || Number(s.size_bytes) > Number(prev.size_bytes)) resMap.set(r, s);
+  if (!P) return;
+  const v = P.v;
+  const A = pEl("pAudioList"),
+    S = pEl("pSubList");
+  if (!A || !S) return;
+  A.innerHTML = "";
+  S.innerHTML = "";
+  const mkOpt = (list, txt, sel, fn) => {
+    const d = document.createElement("div");
+    d.className = "opt" + (sel ? " sel" : "");
+    d.textContent = txt;
+    d.setAttribute("role", "button");
+    d.tabIndex = 0;
+    d.onclick = fn;
+    d.onkeydown = (ev) => {
+      if (ev.key === "Enter") fn();
+    };
+    list.appendChild(d);
+  };
+  const tracks = (P.audioTracks || []).slice();
+  if (!tracks.length && P.audioId) {
+    tracks.push({ subject_id: P.audioId, language: "Original Audio", original: true });
   }
-  mkOpt(Q, "Auto", "best available", P.quality === "auto", () => {
-    P.quality = "auto";
-    buildTracks();
-    applyQuality("auto");
-  });
-  [...resMap.entries()]
-    .sort((a, b) => b[0] - a[0])
-    .forEach(([r, s]) => {
-      mkOpt(Q, `${r}p`, fmtSize(s.size_bytes), P.quality === String(r), () => {
-        P.quality = String(r);
+  if (!tracks.length && P.manualSrc) {
+    tracks.push({ subject_id: "", language: "Default audio", original: true });
+  }
+  const curId = String(P.audioId || "");
+  const busyId = P.audioSwitching ? String(P.audioSwitching) : "";
+  for (const tr of tracks) {
+    const id = String(tr.subject_id || "");
+    const active = id === curId;
+    const txt = (tr.language || tr.code || "Audio").trim() + (busyId && busyId === id ? " …" : "");
+    mkOpt(A, txt, active, () => {
+      if (busyId || active) return;
+      switchAudio(tr);
+    });
+  }
+  // In-manifest alternate audio renditions (HLS/DASH) when present.
+  const hlsTr = P.engine === "hls" && P.hls && Array.isArray(P.hls.audioTracks) ? P.hls.audioTracks : [];
+  const natTr = v.audioTracks;
+  if (hlsTr.length > 1) {
+    const sep = document.createElement("div");
+    sep.className = "opt-sep";
+    sep.textContent = "Stream audio";
+    A.appendChild(sep);
+    hlsTr.forEach((t, i) => {
+      mkOpt(A, t.name || t.lang || "Audio track " + (i + 1), P.hls.audioTrack === i, () => {
+        try {
+          P.hls.audioTrack = i;
+        } catch (e) {}
         buildTracks();
-        applyQuality(String(r));
       });
     });
-
-  // Audio: dubs + original
-  if (P.audioTracks.length) {
-    P.audioTracks.forEach((t) => {
-      mkOpt(A, t.label, t.hint || "", P.audioId === t.id, () => {
-        if (P.audioId === t.id) return;
-        P.audioId = t.id;
+  } else if (natTr && natTr.length > 1) {
+    for (let i = 0; i < natTr.length; i++) {
+      mkOpt(A, natTr[i].label || natTr[i].language || "Track " + (i + 1), natTr[i].enabled, () => {
+        for (let j = 0; j < natTr.length; j++) natTr[j].enabled = j === i;
         buildTracks();
-        switchAudio(t.id);
       });
-    });
-  } else {
-    mkOpt(A, "Original Audio", "", true, () => {});
+    }
   }
-
-  // Subtitles: Off + every caption language the CDN returned
-  mkOpt(S, "Off", "", P.subCode === "off", () => {
+  const tt = [...(v.textTracks || [])].filter((t) => t.kind === "subtitles" || t.kind === "captions");
+  const anyOn = tt.some((t) => t.mode === "showing");
+  mkOpt(S, "Off", !anyOn, () => {
+    tt.forEach((t) => (t.mode = "disabled"));
     P.subCode = "off";
     buildTracks();
-    applySubtitle("off");
   });
-  P.subtitles.forEach((s) => {
-    const code = s.code || s.language;
-    mkOpt(S, s.language || code, (s.code || "").toLowerCase(), P.subCode === code, () => {
-      P.subCode = code;
+  tt.forEach((t, i) => {
+    mkOpt(S, t.label || "Subtitle " + (i + 1), t.mode === "showing", () => {
+      tt.forEach((x, j) => (x.mode = j === i ? "showing" : "disabled"));
+      P.subCode = t.language || t.label || String(i);
       buildTracks();
-      applySubtitle(code);
     });
   });
-  if (!P.subtitles.length) {
-    const d = document.createElement("div");
-    d.className = "opt";
-    d.style.color = "#777";
-    d.textContent = "No subtitles";
-    S.appendChild(d);
-  }
-  if (P.trkPop.classList.contains("on") && activeCol >= 0 && !P.trkPop.contains(document.activeElement)) {
-    const col = cols[activeCol];
-    const target = col.querySelector(".opt.sel") || col.querySelector(".opt");
-    if (target) focusEl(target);
-  }
-}
-
-async function applyQuality(quality) {
-  if (!P.ctx) return;
-  const t = P.v.currentTime;
-  const playing = !P.v.paused;
-  P.v.src = watchSrc(P.ctx.playId, P.ctx.playSlug, P.ctx.se, P.ctx.ep, quality);
-  await waitMetadata();
-  if (t > 1) {
-    try {
-      P.v.currentTime = t;
-    } catch {}
-  }
-  if (playing) P.v.play().catch(() => {});
-  pToast(`Quality: ${quality === "auto" ? "Auto" : `${quality}p`}`);
-}
-
-async function applySubtitle(code) {
-  P.v.querySelectorAll("track").forEach((t) => t.remove());
-  if (P.activeSubUrl) {
-    URL.revokeObjectURL(P.activeSubUrl);
-    P.activeSubUrl = null;
-  }
-  if (code === "off") return;
-  const sub = P.subtitles.find((s) => (s.code || s.language) === code);
-  if (!sub) return;
-  try {
-    let vtt;
-    if (sub.local) {
-      vtt = sub.vtt;
-    } else {
-      const apiBase = String(window.__BANDIT_API_BASE__ || "").replace(/\/+$/, "");
-      const res = await fetch(`${apiBase}/api/subtitle?u=${encodeURIComponent(sub.url)}`);
-      if (!res.ok) throw new Error(`subtitle ${res.status}`);
-      vtt = await res.text();
-    }
-    P.activeSubUrl = URL.createObjectURL(new Blob([vtt], { type: "text/vtt" }));
-    const track = document.createElement("track");
-    track.kind = "subtitles";
-    track.label = sub.language || code;
-    track.srclang = sub.code || "en";
-    track.src = P.activeSubUrl;
-    track.default = true;
-    P.v.appendChild(track);
-    if (track.track) track.track.mode = "showing";
-    track.addEventListener("load", () => {
-      if (track.track) track.track.mode = "showing";
-    });
-    pToast(`Subtitles: ${sub.language || code}`);
-  } catch (err) {
-    pToast(`Couldn't load subtitles: ${err.message}`);
-  }
-}
-
-async function switchAudio(trackId) {
-  const track = P.audioTracks.find((a) => a.id === trackId);
-  if (!track || !P.ctx) return;
-  const t = P.v.currentTime;
-  const playing = !P.v.paused;
-  const prevQuality = P.quality;
-  pToast(`Switching to ${track.label}…`);
-  try {
-    const data = await api(streamApi(track.subjectId || P.ctx.subjectId, track.detailPath || P.ctx.baseDetailPath, P.ctx.se, P.ctx.ep));
-    if (!data.sources?.length) throw new Error("No streams for this audio track");
-
-    P.ctx.playId = track.subjectId || P.ctx.subjectId;
-    P.ctx.playSlug = track.detailPath || P.ctx.baseDetailPath;
-    P.sources = data.sources;
-    P.subtitles = data.subtitles || [];
-    const keep =
-      prevQuality !== "auto" && P.sources.some((s) => String(parseInt(s.resolution, 10)) === prevQuality) ? prevQuality : "auto";
-    P.quality = keep;
-
-    P.v.src = watchSrc(P.ctx.playId, P.ctx.playSlug, P.ctx.se, P.ctx.ep, keep);
-    await waitMetadata();
-    if (t > 1) {
-      try {
-        P.v.currentTime = t;
-      } catch {}
-    }
-    if (playing) P.v.play().catch(() => {});
-
-    if (P.subCode !== "off" && P.subtitles.some((s) => (s.code || s.language) === P.subCode)) await applySubtitle(P.subCode);
-    else if (P.subCode !== "off") {
-      P.subCode = "off";
-      await applySubtitle("off");
-    }
-    buildTracks();
-    pToast(`Audio: ${track.label}`);
-  } catch (err) {
-    pToast(`Couldn't switch audio: ${err.message}`);
-  }
-}
-
-/* compute the next episode from season counts (fallback: TMDB) */
-function computeNext(resolved, info, se, ep) {
-  const seasons = (resolved.seasons?.length
-    ? resolved.seasons
-    : (info?.seasons || []).map((s) => ({ season: s.season, episode_count: s.episode_count }))
-  ).filter((s) => s.episode_count > 0);
-  if (!seasons.length) return null;
-  const cur = seasons.find((s) => s.season === se);
-  let nxt = null;
-  if (cur && ep < cur.episode_count) nxt = { se, ep: ep + 1 };
-  else {
-    const idx = seasons.findIndex((s) => s.season === se);
-    const after = seasons[idx + 1];
-    if (after) nxt = { se: after.season, ep: 1 };
-  }
-  if (!nxt) return null;
-  return { ...nxt, label: `S${nxt.se} E${nxt.ep}`, name: "" };
-}
-
-/* ────────────────────────── openPlayer ────────────────────────── */
-
-let openSeq = 0;
-
-async function openPlayer(slug, params) {
-  const token = ++openSeq;
-  const [type, id] = splitSlug(slug);
-  if (!type || !id) {
-    location.hash = "#/";
-    return;
-  }
-  const se = Number(params.get("se") ?? (type === "tv" ? 1 : 0)) || (type === "tv" ? 1 : 0);
-  const ep = Number(params.get("ep") ?? (type === "tv" ? 1 : 0)) || (type === "tv" ? 1 : 0);
-  const forcedSlug = (params.get("mb") || "").trim();
-  P.embed = !!EMBED;
-
-  if (!P.open) {
-    P.open = true;
-    P.el.classList.add("on");
-    document.body.classList.add("player-open");
-    document.body.style.overflow = "hidden";
-  }
-  clearInterval(P.saveTimer);
-  closePops();
-  closeCtx();
-  P.pauseInfo.classList.remove("on");
-  P.ui.classList.remove("hide");
-  P.matches = [];
-  P.sources = [];
-  P.subtitles = [];
-  P.audioTracks = [];
-  P.seasonEps = null;
-  P.quality = "auto";
-  P.audioId = "orig";
-  P.subCode = "off";
-  P.speed = 1;
-  P.v.playbackRate = 1;
-  P.speedR.value = "1";
-  P.speedV.textContent = "1x";
-  P.v.pause();
-  P.v.removeAttribute("src");
-  P.v.load();
-  P.nextBtn.hidden = true;
-  P.epsBtn.hidden = type !== "tv";
-  P.matchBtn.hidden = true;
-  P.fill.style.width = "0%";
-  P.time.textContent = "0:00";
-  P.ctx = {
-    slug,
-    type,
-    id,
-    se,
-    ep,
-    title: "",
-    backHref: `#/title/${slug}`,
-    subjectId: null,
-    playId: null,
-    playSlug: null,
-    baseDetailPath: null,
-    matchName: "",
-    info: null,
-    epInfo: null,
-    seasons: [],
-    seasonList: [],
-    next: null,
-    fromTv: tvNavUsed,
+  const up = document.createElement("label");
+  up.className = "opt";
+  up.textContent = "＋ Load .vtt / .srt file";
+  const inp = document.createElement("input");
+  inp.type = "file";
+  inp.accept = ".vtt,.srt";
+  inp.hidden = true;
+  up.appendChild(inp);
+  inp.onchange = () => {
+    const f = inp.files[0];
+    if (!f) return;
+    const r = new FileReader();
+    r.onload = () => {
+      let txt = r.result;
+      if (!/^WEBVTT/.test(txt))
+        txt = "WEBVTT\n\n" + txt.replace(/\r/g, "").replace(/(\d+:\d+:\d+),(\d+)/g, "$1.$2");
+      const tr = document.createElement("track");
+      tr.kind = "subtitles";
+      tr.label = f.name.replace(/\.\w+$/, "");
+      tr.src = URL.createObjectURL(new Blob([txt], { type: "text/vtt" }));
+      tr.default = true;
+      v.appendChild(tr);
+      setTimeout(() => {
+        const all = [...(v.textTracks || [])].filter((t) => t.kind === "subtitles" || t.kind === "captions");
+        all.forEach((t, j) => (t.mode = j === all.length - 1 ? "showing" : "disabled"));
+        buildTracks();
+      }, 200);
+    };
+    r.readAsText(f);
   };
-  tvNavUsed = false;
-
-  const prefs = LS.read(LS.prefs, {});
-  P.v.volume = typeof prefs.volume === "number" ? prefs.volume : 1;
-  P.volR.value = String(P.v.volume);
-  P.v.muted = false;
-  setMuteIcon();
-  setPlayIcon();
-
-  P.titleEl.textContent = "Loading…";
-  P.subEl.textContent = "";
-  document.title = "Bandit — Loading…";
-  showLoading("Loading title…");
-
-  // 1. TMDB metadata
-  let info = null;
-  try {
-    info = await getTitle(type, id);
-  } catch {}
-  if (token !== openSeq) return;
-  P.ctx.info = info;
-  const titleText = info?.name || slug;
-  P.ctx.title = titleText;
-  P.titleEl.textContent = titleText;
-  P.subEl.textContent = type === "tv" ? `Season ${se} · Episode ${ep}` : info?.year || "";
-  document.title = `${titleText} — Bandit`;
-  if (info?.seasons?.length) P.ctx.seasonList = info.seasons;
-
-  // 2. Resolve the stream (or use the manual pick from ?mb=)
-  showLoading("Finding your stream…");
-  let resolved;
-  try {
-    resolved = await resolvePlay({
-      type,
-      id,
-      se: type === "tv" ? se : "0",
-      ep: type === "tv" ? ep : "0",
-      title: info?.name || "",
-      year: info?.year || "",
-      ...(info?.original_name ? { alt: info.original_name } : {}),
-      ...(info?.imdb_id ? { imdb: info.imdb_id } : {}),
-      ...(forcedSlug ? { slug: forcedSlug } : {}),
-    });
-  } catch (err) {
-    if (token !== openSeq) return;
-    showErrorPanel("Couldn't resolve playback", err.message, { retry: () => openPlayer(slug, params) });
-    return;
-  }
-  if (token !== openSeq) return;
-
-  if (!resolved.available) {
-    showMatchPanel(resolved, type === "tv" ? se : 0, type === "tv" ? ep : 0);
-    return;
-  }
-
-  P.ctx.subjectId = resolved.subject_id;
-  P.ctx.playId = resolved.subject_id;
-  P.ctx.playSlug = resolved.detail_path;
-  P.ctx.baseDetailPath = resolved.detail_path;
-  P.ctx.matchName = resolved.match?.name || titleText;
-  P.subEl.textContent = `${type === "tv" ? `S${se}E${ep} · ` : ""}${P.ctx.matchName}`;
-
-  // Alternates for the "wrong title?" button
-  const seen = new Set([resolved.detail_path]);
-  P.matches = [...(resolved.candidates || []), ...(resolved.suggestions || [])]
-    .filter((m) => m && m.slug && !seen.has(m.slug) && seen.add(m.slug))
-    .slice(0, 8);
-  P.matchBtn.hidden = !P.matches.length;
-
-  // Audio tracks from dubs
-  const dubs = Array.isArray(resolved.dubs) ? resolved.dubs : [];
-  P.audioTracks = [{ id: "orig", label: "Original Audio", hint: "", subjectId: resolved.subject_id, detailPath: resolved.detail_path }];
-  for (const d of dubs) {
-    if (!d || !d.subjectId) continue;
-    if (d.original) continue;
-    if (d.type !== 0) continue; // type 1 = subtitle-only variant
-    P.audioTracks.push({
-      id: String(d.subjectId),
-      label: d.lanName || `${d.lanCode || "Audio"} dub`,
-      hint: (d.lanCode || "").toUpperCase(),
-      subjectId: String(d.subjectId),
-      detailPath: d.detailPath || resolved.detail_path,
-    });
-  }
-
-  // Next episode + episode counts
-  P.ctx.seasons = resolved.seasons || [];
-  if (type === "tv") {
-    try {
-      const sd = await getSeason(id, se);
-      const curEp = sd.episodes?.find((e) => e.ep === ep);
-      if (curEp) {
-        P.ctx.epInfo = {
-          ep: curEp.ep,
-          name: curEp.name,
-          overview: curEp.overview || "",
-          still_url: curEp.still_url || null,
-          runtime: curEp.runtime || null,
-          air_date: curEp.air_date || null,
-          rating: curEp.rating || null,
-        };
-      }
-    } catch {}
-  }
-  if (type === "tv") {
-    const nx = computeNext(resolved, info, se, ep);
-    if (nx) {
-      // enrich next label with the TMDB episode name when available
-      try {
-        const sd = await getSeason(id, nx.se);
-        const epInfo = sd.episodes?.find((e) => e.ep === nx.ep);
-        if (epInfo?.name) nx.name = epInfo.name;
-      } catch {}
-      P.ctx.next = nx;
-      P.nextBtn.hidden = false;
-    }
-  }
-  if (token !== openSeq) return;
-
-  // 3. Streams
-  showLoading("Loading stream…");
-  let data;
-  try {
-    data = await api(streamApi(resolved.subject_id, resolved.detail_path, se, ep));
-  } catch (err) {
-    if (token !== openSeq) return;
-    showErrorPanel("Couldn't load the stream", err.message || "No streams found for this episode.", {
-      retry: () => openPlayer(slug, params),
-    });
-    return;
-  }
-  if (token !== openSeq) return;
-  if (!data.sources?.length) {
-    showErrorPanel(
-      "No streams available",
-      "No playable sources for this episode. Try another episode or quality.",
-      { retry: () => openPlayer(slug, params) }
-    );
-    return;
-  }
-
-  P.sources = data.sources;
-  P.subtitles = data.subtitles || [];
-
-  // 4. Play with resume
-  const key = `${type}-${id}:${se}:${ep}`;
-  const saved = getProgress()[key];
-  const startAt = saved?.time > 15 && (!saved.duration || saved.time < saved.duration - 20) ? saved.time : 0;
-
-  hideEmpty();
-  P.v.src = watchSrc(resolved.subject_id, resolved.detail_path, se, ep, "auto");
-  await waitMetadata();
-  if (token !== openSeq) return;
-  if (startAt) {
-    try {
-      P.v.currentTime = startAt;
-      pToast(`Resuming at ${fmtTime(startAt)}`);
-    } catch {}
-  }
-  try {
-    await P.v.play();
-    setPlayIcon();
-  } catch {
-    setPlayIcon();
-  }
-
-  // 5. Save progress
-  P.saveTimer = setInterval(() => {
-    if (!P.open || !P.v.duration || P.v.currentTime < 1) return;
-    saveProgress(key, {
-      type,
-      id: String(id),
-      title: titleText,
-      poster: info?.poster_url || resolved.poster_url || null,
-      se: Number(se),
-      ep: Number(ep),
-      time: P.v.currentTime,
-      duration: P.v.duration,
-    });
-  }, 4000);
-
-  wakeUi();
-  setPauseDetails();
-  refreshPause();
+  S.appendChild(up);
 }
 
-/* ────────────── title details sheet: right-click / long-press ────────────── */
-
-let ctxLongFired = false;
-let ctxPressTimer = null;
-let ctxPressStart = null;
-const ctxOpen = () => P.ctxSheet.classList.contains("on");
-function closeCtx() {
-  P.ctxSheet.classList.remove("on");
-}
-function showCtx() {
-  const c = P.ctx;
-  if (!c) return;
-  const info = c.info || {};
-  const isTv = c.type === "tv";
-  const ep = isTv ? c.epInfo : null;
-  const title = info.name || c.title || c.matchName || "Unknown title";
-  const poster = info.poster_url
-    ? `<img src="${esc(info.poster_url)}" alt="" />`
-    : `<div class="ph" style="font-family:'Bebas Neue',Impact,sans-serif;font-size:34px;position:absolute;inset:0">${esc((title[0] || "?").toUpperCase())}</div>`;
-  const backdrop = info.backdrop_url ? `<img src="${esc(info.backdrop_url)}" alt="" />` : "";
-  const logo = info.logo_url
-    ? `<img class="ctx-logo" src="${esc(info.logo_url)}" alt="${esc(title)}" onerror="this.remove()" />`
-    : `<div class="ctx-title">${esc(title)}</div>`;
-  const metaParts = [];
-  if (isTv) {
-    metaParts.push(`S${c.se} E${c.ep}`);
-    if (ep?.name) metaParts.push(ep.name);
-    if (ep?.runtime) metaParts.push(`${ep.runtime}m`);
-  } else {
-    if (info.year) metaParts.push(String(info.year));
-    if (info.runtime) metaParts.push(fmtRuntime(info.runtime));
-  }
-  if (info.rating) metaParts.push(`★ ${info.rating}`);
-  (info.genres || []).slice(0, 3).forEach((g) => metaParts.push(g));
-  const epDesc = isTv ? ep?.overview || "" : "";
-  const desc = info.overview || epDesc || "";
-  const url = embedUrlFor(c);
-  const tmdb = `https://www.themoviedb.org/${isTv ? "tv" : "movie"}/${c.id}`;
-  P.ctxCard.innerHTML = `
-    <div class="ctx-top">
-      <div class="ctx-bg">${backdrop}</div>
-      <div class="ctx-poster">${poster}</div>
-      <div class="ctx-head">
-        <div class="ctx-eyebrow">${isTv ? "Series" : "Movie"} · Now playing</div>
-        ${logo}
-        <div class="ctx-meta">${metaParts.map((x) => `<span>${esc(x)}</span>`).join(" · ")}</div>
-      </div>
-    </div>
-    ${desc ? `<p class="ctx-desc">${esc(desc)}</p>` : ""}
-    ${isTv && ep?.name ? `<div class="ctx-ep"><b>${esc(`Episode ${c.ep} · ${ep.name}`)}</b>${ep.overview ? `<small>${esc(ep.overview)}</small>` : ""}</div>` : ""}
-    <div class="ctx-url">${esc(url)}</div>
-    <div class="ctx-actions">
-      <button class="btn btn-primary" data-ctx="copy">Copy embed URL</button>
-      <button class="btn btn-ghost" data-ctx="embed">Copy iframe code</button>
-      <a class="btn btn-ghost" href="${tmdb}" target="_blank" rel="noreferrer">TMDB page</a>
-      <button class="btn btn-ghost" data-ctx="close">Close</button>
-    </div>`;
-  P.ctxCard.querySelectorAll("[data-ctx]").forEach((b) =>
-    b.addEventListener("click", async (ev) => {
-      ev.stopPropagation();
-      const a = b.dataset.ctx;
-      if (a === "close") return closeCtx();
-      const txt =
-        a === "copy"
-          ? url
-          : `<iframe src="${url}" width="100%" height="100%" frameborder="0" allow="autoplay; fullscreen; picture-in-picture" allowfullscreen></iframe>`;
-      try {
-        await navigator.clipboard.writeText(txt);
-        pToast(a === "copy" ? "Embed URL copied" : "Iframe code copied");
-      } catch {
-        pToast(url);
-      }
-    })
-  );
-  P.ctxSheet.classList.add("on");
-}
-P.ctxSheet.addEventListener("click", (e) => {
-  if (e.target === P.ctxSheet) closeCtx();
-});
-P.ctxCard.addEventListener("contextmenu", (e) => e.stopPropagation());
-P.el.addEventListener("contextmenu", (e) => {
-  if (!P.open) return;
-  e.preventDefault();
-  if (!P.empty.classList.contains("on")) showCtx();
-});
-const cancelCtxPress = () => {
-  clearTimeout(ctxPressTimer);
-  ctxPressTimer = null;
-  ctxPressStart = null;
-};
-P.el.addEventListener("pointerdown", (e) => {
-  if (e.pointerType === "mouse" || !P.open || P.empty.classList.contains("on")) return;
-  if (e.target.closest && e.target.closest(".ui .bot, .ui .top, .pop, .pause-info, #empty")) return;
-  cancelCtxPress();
-  ctxPressStart = { x: e.clientX, y: e.clientY };
-  ctxPressTimer = setTimeout(() => {
-    ctxLongFired = true;
-    ctxPressStart = null;
-    showCtx();
-    if (navigator.vibrate) try { navigator.vibrate(10); } catch {}
-  }, 550);
-});
-P.el.addEventListener("pointermove", (e) => {
-  if (!ctxPressStart) return;
-  if (Math.hypot(e.clientX - ctxPressStart.x, e.clientY - ctxPressStart.y) > 12) cancelCtxPress();
-});
-["pointerup", "pointercancel", "pointerleave"].forEach((t) => P.el.addEventListener(t, cancelCtxPress));
-
-/* ────────────────────────── closePlayer + keys ────────────────────────── */
-
-function closePlayer() {
-  if (!P.open) return;
-  P.open = false;
-  clearInterval(P.saveTimer);
-  clearTimeout(P.hideTimer);
-  openSeq++;
-  P.v.pause();
-  P.v.removeAttribute("src");
-  P.v.load();
-  closePops();
-  closeCtx();
-  P.el.classList.remove("on");
-  document.body.classList.remove("player-open");
-  document.body.style.overflow = "";
-  hideEmpty();
-  P.pauseInfo.classList.remove("on");
-  if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
-}
-
+/* player keyboard shortcuts */
 document.addEventListener("keydown", (e) => {
-  if (!P.open) return;
-  const tag = (e.target?.tagName || "").toLowerCase();
-  const isRange = tag === "input" && e.target?.type === "range";
-  if (isRange) {
-    if (e.key === "Escape" || e.key === "Backspace") {
-      e.preventDefault();
-      closePops();
-      e.target.blur();
-    }
-    return;
-  }
-  wakeUi();
-  if (ctxOpen()) {
-    if (e.key === "Escape" || e.key === "Backspace") {
-      e.preventDefault();
-      closeCtx();
-      return;
-    }
-    return;
-  }
-
-  // Empty panel over the video (match picker / error / loading)
-  if (P.empty.classList.contains("on")) {
-    if (e.key.startsWith("Arrow")) {
-      if (spatialMove(e.key, P.empty)) e.preventDefault();
-    } else if (e.key === "Enter" || e.key === " " || e.key === "MediaPlayPause") {
-      const a = document.activeElement;
-      if (a && a !== document.body && P.empty.contains(a)) {
-        e.preventDefault();
-        a.click();
-      }
-    } else if (e.key === "Escape" || e.key === "Backspace") {
-      e.preventDefault();
-      const backBtn = $("#emptyBack");
-      if (backBtn) backBtn.click();
-    }
-    return;
-  }
-
-  // D-pad inside an open popup
-  const openPop = POPS.map(popEl).find((el) => el.classList.contains("on"));
-  if (openPop) {
-    if (e.key.startsWith("Arrow")) {
-      e.preventDefault();
-      spatialMove(e.key, openPop);
-      return;
-    }
-    if (e.key === "Enter" || e.key === " ") {
-      e.preventDefault();
-      const a = document.activeElement;
-      if (a && openPop.contains(a)) a.click();
-      return;
-    }
-    if (e.key === "Escape" || e.key === "Backspace" || e.key === "BrowserBack" || e.key === "GoBack") {
-      e.preventDefault();
-      closePops();
-      return;
-    }
-  }
-
-  // TV mode: D-pad moves across player controls, OK activates focused control
-  if (document.body.classList.contains("tv")) {
-    if (e.key === " " || e.key === "k" || e.key === "MediaPlayPause") {
-      e.preventDefault();
-      togglePlay();
-      return;
-    }
-    if (e.key === "Enter") {
-      const a = document.activeElement;
-      e.preventDefault();
-      if (a && a !== P.el && P.ui.contains(a)) {
-        if (a === P.bar) return;
-        if (a.tagName === "INPUT" && a.type === "range") return;
-        a.click();
-        return;
-      }
-      togglePlay();
-      return;
-    }
-    if (e.key.startsWith("Arrow")) {
-      const a = document.activeElement;
-      if (a === P.bar && (e.key === "ArrowLeft" || e.key === "ArrowRight")) {
-        e.preventDefault();
-        skip(e.key === "ArrowRight" ? 10 : -10);
-        return;
-      }
-      if (a && P.ui.contains(a) && a.tagName === "INPUT" && a.type === "range") {
-        if (e.key === "ArrowLeft" || e.key === "ArrowRight") return;
-      }
-      if (a === P.mute && (e.key === "ArrowUp" || e.key === "ArrowDown")) {
-        e.preventDefault();
-        P.v.volume = Math.min(1, Math.max(0, P.v.volume + (e.key === "ArrowUp" ? 0.1 : -0.1)));
-        P.volR.value = String(P.v.volume);
-        P.v.muted = false;
-        setMuteIcon();
-        return;
-      }
-      e.preventDefault();
-      wakeUi();
-      const list = visibleFocusables(P.ui);
-      if (!list.length) return;
-      if (!a || !P.ui.contains(a) || a === P.el) {
-        const start = list.find((el) => el === P.playBtn) || list[0];
-        focusEl(start);
-      } else {
-        spatialMove(e.key, P.ui);
-      }
-      return;
-    }
-    if (e.key === "Escape" || e.key === "Backspace" || e.key === "BrowserBack" || e.key === "GoBack") {
-      if (document.fullscreenElement) return;
-      const a = document.activeElement;
-      if (a && a !== P.el && P.ui.contains(a)) {
-        e.preventDefault();
-        a.blur();
-        return;
-      }
-      if (anyPop()) closePops();
-      else location.hash = P.ctx?.backHref || "#/";
-      return;
-    }
-    if (e.key === "MediaTrackNext") {
-      e.preventDefault();
-      if (P.ctx?.next) goWatch(P.ctx.slug, P.ctx.next.se, P.ctx.next.ep);
-      else skip(10);
-      return;
-    }
-    if (e.key === "MediaTrackPrevious") {
-      e.preventDefault();
-      skip(-10);
-      return;
-    }
-  }
-
-  if (e.key === " " || e.key === "k" || e.key === "MediaPlayPause") {
+  if (!P || !P.v || !$("#player").classList.contains("on") || !P.ui) return;
+  const t = e.target;
+  if (/INPUT|TEXTAREA|SELECT/.test(t.tagName)) return;
+  const v = P.v;
+  const dark = t.tagName === "BUTTON" || t.tagName === "A" || t.hasAttribute?.("role");
+  wake();
+  if (e.key === " " || ((e.key === "k" || e.key === "K") && !dark)) {
     e.preventDefault();
-    togglePlay();
-  } else if (e.key === "Enter") {
+    v.paused ? v.play().catch(() => {}) : v.pause();
+  } else if (e.key === "ArrowRight") {
     e.preventDefault();
-    togglePlay();
-  } else if (e.key === "ArrowRight" || e.key === "l") {
+    v.currentTime = Math.min(v.duration || 1e9, (v.currentTime || 0) + 10);
+  } else if (e.key === "ArrowLeft") {
     e.preventDefault();
-    skip(10);
-  } else if (e.key === "ArrowLeft" || e.key === "j") {
-    e.preventDefault();
-    skip(-10);
+    v.currentTime = Math.max(0, (v.currentTime || 0) - 10);
   } else if (e.key === "ArrowUp") {
     e.preventDefault();
-    P.v.volume = Math.min(1, P.v.volume + 0.05);
-    P.volR.value = String(P.v.volume);
-    P.v.muted = false;
-    setMuteIcon();
+    v.volume = Math.min(1, Math.round((v.volume + 0.1) * 10) / 10);
+    v.muted = false;
+    pvToast(`Volume ${Math.round(v.volume * 100)}%`);
   } else if (e.key === "ArrowDown") {
     e.preventDefault();
-    P.v.volume = Math.max(0, P.v.volume - 0.05);
-    P.volR.value = String(P.v.volume);
-    setMuteIcon();
-  } else if (e.key === "f") {
-    toggleFullscreen();
-  } else if (e.key === "m") {
-    P.mute.click();
-  } else if (e.key === "MediaTrackNext") {
-    e.preventDefault();
-    if (P.ctx?.next) goWatch(P.ctx.slug, P.ctx.next.se, P.ctx.next.ep);
-    else skip(10);
-  } else if (e.key === "MediaTrackPrevious") {
-    e.preventDefault();
-    skip(-10);
-  } else if (e.key === "Escape" || e.key === "Backspace") {
-    if (document.fullscreenElement) return;
-    if (anyPop()) closePops();
-    else location.hash = P.ctx?.backHref || "#/";
+    v.volume = Math.max(0, Math.round((v.volume - 0.1) * 10) / 10);
+    pvToast(`Volume ${Math.round(v.volume * 100)}%`);
+  } else if (e.key === "f" || e.key === "F") {
+    if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
+    else if ($("#player").requestFullscreen) $("#player").requestFullscreen().catch(() => {});
+    else if (v.webkitEnterFullscreen) v.webkitEnterFullscreen();
+  } else if (e.key === "m" || e.key === "M") {
+    v.muted = !v.muted;
+  } else if (e.key === "Escape") {
+    if (anyPop()) {
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      closePops();
+    }
   }
 });
 
-/* TV / remote navigation outside the player */
-document.addEventListener("keydown", (e) => {
-  if (P.open) return;
-  const tag = (e.target?.tagName || "").toLowerCase();
-  const isField = tag === "input" || tag === "textarea" || tag === "select";
-  if (tvSearchOpen) {
-    if (isField && e.key === "Backspace") return;
-    if (e.key.startsWith("Arrow")) {
-      if (spatialMove(e.key, tvSearchEl)) {
-        e.preventDefault();
-        tvNavUsed = true;
+function waitFor(key) {
+  return new Promise((ok, no) => {
+    let n = 0;
+    const i = setInterval(() => {
+      if (current?.key === key) {
+        clearInterval(i);
+        ok();
+      } else if (++n > 80) {
+        clearInterval(i);
+        no();
       }
+    }, 100);
+  });
+}
+
+
+
+/* ========== sidebar ========== */
+function setMenu(open) {
+  const d = $("#drawer"),
+    b = $('[data-act="menu"]');
+  if (open) {
+    let i = 0;
+    const link = (r, n, cls = "") => `<button class="${cls} ${route === r ? "on" : ""}" data-go="${r}" style="--i:${i++}">${n}</button>`;
+    d.innerHTML = `<nav aria-label="Menu">${link("home", "Home")}${link("hub/series", "Series")}${link("hub/movies", "Movies")}${link("hub/anime", "Anime")}${link("categories", "Categories")}<hr>${["Comedy", "Drama", "Fantasy", "Sci-Fi", "Family", "Action", "Crime", "Horror", "Romance", "Thriller", "Documentary", "Animation"].map((g) => link("genre/" + g, LABEL[g] || g, "sub")).join("")}<hr>${link("hub/kdrama", "K-Drama", "sub")}${link("mylist", "My List", "sub")}</nav>`;
+  }
+  d.classList.toggle("on", open);
+  document.body.classList.toggle("menu", open);
+  if (b) {
+    b.innerHTML = open ? '<b class="x">✕</b>' : icon("menu");
+    b.setAttribute("aria-label", open ? "Close menu" : "Menu");
+    b.setAttribute("aria-expanded", open);
+  }
+}
+
+/* ========== motion ========== */
+const reveal =
+  "IntersectionObserver" in window
+    ? new IntersectionObserver(
+        (l) =>
+          l.forEach((e) => {
+            if (e.isIntersecting) {
+              e.target.classList.add("seen");
+              reveal.unobserve(e.target);
+            }
+          }),
+        { rootMargin: "0px 0px -5% 0px" }
+      )
+    : null;
+if (reveal)
+  new MutationObserver(() => app.querySelectorAll("section:not(.rv),.feature:not(.rv)").forEach((el) => {
+    el.classList.add("rv");
+    reveal.observe(el);
+  })).observe(app, { childList: true, subtree: true });
+const loaded = (e) => {
+  if (e.target.tagName === "IMG") e.target.classList.add("ld");
+};
+document.addEventListener("load", loaded, true);
+document.addEventListener("error", loaded, true);
+let sx = null,
+  sy = 0;
+document.addEventListener(
+  "touchstart",
+  (e) => {
+    sx = e.target.closest("#hero") ? e.touches[0].clientX : null;
+    sy = e.touches[0].clientY;
+  },
+  { passive: true }
+);
+document.addEventListener(
+  "touchend",
+  (e) => {
+    if (sx == null || heroList.length < 2) return;
+    const dx = e.changedTouches[0].clientX - sx,
+      dy = e.changedTouches[0].clientY - sy;
+    sx = null;
+    if (Math.abs(dx) > 50 && Math.abs(dx) > Math.abs(dy) * 1.5) {
+      slide((heroI + (dx < 0 ? 1 : heroList.length - 1)) % heroList.length);
+      startHero();
+    }
+  },
+  { passive: true }
+);
+
+/* quick menu on posters */
+function cardMenu(key) {
+  const x = known.get(key) || me().list.concat(me().seen).find((y) => y.key === key) || me().progress[key]?.item;
+  if (!x) return;
+  const inList = me().list.some((y) => y.key === key);
+  dlg.dataset.key = key;
+  modal(`<h3>${esc(x.title)}</h3><div class="sheet"><button data-act="cardPlay">▶ Play</button><button data-act="cardList">${inList ? "✓ Remove from My List" : "+ Add to My List"}</button><button data-go="title/${x.type}/${x.id}">ⓘ More info</button>${me().progress[key] ? '<button data-act="cardForget">✕ Remove from Continue Watching</button>' : ""}</div>`);
+}
+const dlgItem = () => {
+  const k = dlg.dataset.key;
+  return known.get(k) || me().list.concat(me().seen).find((y) => y.key === k) || me().progress[k]?.item;
+};
+
+/* ========== dialogs and events ========== */
+const dlg = $("#dlg");
+function modal(h) {
+  dlg.innerHTML = h + '<div class="btns"><button class="btn" data-act="closeDlg">Close</button></div>';
+  if (!dlg.open) dlg.showModal();
+}
+const acts = {
+  menu() {
+    setMenu(!$("#drawer").classList.contains("on"));
+  },
+  profiles() {
+    modal(`<h3>Who's watching?</h3><div class="people">${DB.profiles.map((p) => `<button data-profile="${p.id}"><span class="av" style="background:${p.color};${p.id === DB.current ? "outline:3px solid #fff" : ""}">${esc(p.name[0].toUpperCase())}</span>${esc(p.name)}</button>`).join("")}</div><form id="newp"><input name="n" placeholder="New profile name" required maxlength="14"><button class="btn p">Add profile</button></form>`);
+  },
+  closeDlg() {
+    dlg.close();
+  },
+  cardPlay() {
+    const x = dlgItem();
+    dlg.close();
+    play(x.type, x.id);
+  },
+  cardList() {
+    toast(toggleList(dlgItem()) ? "Added to My List" : "Removed from My List");
+    dlg.close();
+    if (route === "mylist") render();
+  },
+  cardForget() {
+    delete me().progress[dlg.dataset.key];
+    save();
+    dlg.close();
+    render();
+  },
+  close() {
+    closePlayer();
+    render();
+  },
+  retry() {
+    render();
+  },
+  more() {
+    more?.();
+  },
+  list() {
+    toast(toggleList(current) ? "Added to My List" : "Removed from My List");
+    drawDetail(token);
+  },
+  like() {
+    const l = me().likes;
+    l[current.key] ? delete l[current.key] : (l[current.key] = 1);
+    save();
+    drawDetail(token);
+  },
+  trailer() {
+    const v = current.videos?.[0];
+    if (!v) return toast("No trailer yet");
+    closePlayer();
+    youtube(v.key, current.title, v.name);
+  },
+  restart() {
+    delete me().progress[current.key];
+    save();
+    drawDetail(token);
+    play(current.type, current.id);
+  },
+  link() {
+    const tv = current.type === "tv";
+    modal(`<h3>Your video for ${esc(current.title)}</h3><form id="link">${tv ? `<input name="s" type="number" min="1" value="${season}" aria-label="Season" required><input name="e" type="number" min="1" value="1" aria-label="Episode" required>` : ""}<input name="u" type="url" placeholder="https://…/video.mp4 (empty removes it)" ${tv ? "" : `value="${esc(DB.videos[current.key] || "")}"`}><button class="btn p">Save</button></form><p class="note" style="margin-left:0">Use a direct .mp4 or .webm link you have the right to stream.</p>`);
+  },
+  about() {
+    modal("<h3>About</h3><p>Banoit shows movie and series information from TMDB. This product uses the TMDB API but is not endorsed or certified by TMDB.</p>");
+  },
+  reset() {
+    modal('<h3>Reset everything?</h3><p>Removes profiles, lists, progress and your video links.</p><div class="btns"><button class="btn p" data-act="doReset">Yes, reset</button></div>');
+  },
+  doReset() {
+    DB = fresh();
+    save();
+    dlg.close();
+    go("home");
+    toast("Data reset");
+  },
+  clearRecent() {
+    me().recent = [];
+    save();
+    results();
+  },
+  clearSearch() {
+    S = freshS();
+    searchPage();
+    $("#q")?.focus();
+  },
+  retrySearch() {
+    results();
+  },
+  voice() {
+    try {
+      const R = window.SpeechRecognition || window.webkitSpeechRecognition,
+        rec = new R();
+      rec.lang = "en-US";
+      rec.onresult = (e) => {
+        S.q = e.results[0][0].transcript;
+        const i = $("#q");
+        if (i) i.value = S.q;
+        remember(S.q);
+        results();
+      };
+      rec.onerror = () => toast("Voice search is not available here");
+      rec.start();
+      toast("Listening…");
+    } catch (e) {
+      toast("Voice search is not available here");
+    }
+  },
+};
+document.addEventListener("click", (e) => {
+  if (e.target.id === "drawer" || e.target.tagName === "NAV") return setMenu(false);
+  const b = e.target.closest("[data-menu],[data-go],[data-act],[data-play],[data-tab],[data-dot],[data-scroll],[data-type],[data-q],[data-hubtab],[data-profile],[data-yt]");
+  if (!b) return;
+  const d = b.dataset;
+  if (d.menu) cardMenu(d.menu);
+  else if (d.go != null) {
+    if (route.startsWith("search")) remember(S.q);
+    if (d.go.startsWith("search")) S = freshS();
+    if (dlg.open) dlg.close();
+    if ($("#player").classList.contains("on")) closePlayer();
+    go(d.go);
+    if (d.go === "search") $("#q")?.focus();
+  } else if (d.act) acts[d.act]?.();
+  else if (d.play) {
+    const [type, id] = d.play.split("/");
+    play(type, id, +d.s || 0, +d.e || 0);
+  } else if (d.yt) youtube(d.yt, current.title, "Extra");
+  else if (d.tab) {
+    tab = d.tab;
+    const y = scrollY;
+    drawDetail(token);
+    scrollTo(0, y);
+  } else if (d.dot != null) slide(+d.dot);
+  else if (d.scroll) {
+    const r = b.parentElement.querySelector(".row");
+    r.scrollBy({ left: d.scroll * r.clientWidth * 0.8, behavior: "smooth" });
+  } else if (d.type != null) {
+    S.type = d.type;
+    document.querySelectorAll("#seg button").forEach((x) => x.classList.toggle("on", x === b));
+    results();
+  } else if (d.q != null) {
+    S.q = d.q;
+    $("#q").value = d.q;
+    remember(d.q);
+    results();
+  } else if (d.hubtab) {
+    hubTab = d.hubtab;
+    render();
+  } else if (d.profile) {
+    DB.current = d.profile;
+    save();
+    dlg.close();
+    current = null;
+    go("home");
+  }
+});
+document.addEventListener("input", (e) => {
+  if (e.target.id === "q") {
+    S.q = e.target.value;
+    clearTimeout(typeT);
+    typeT = setTimeout(results, 350);
+  }
+});
+document.addEventListener("change", (e) => {
+  if (e.target.id === "fg") {
+    S.genre = e.target.value;
+    results();
+  }
+  if (e.target.id === "fs") {
+    S.sort = e.target.value;
+    results();
+  }
+  if (e.target.id === "season") {
+    season = +e.target.value;
+    drawTab(token).catch(() => toast("Could not load that season"));
+  }
+});
+document.addEventListener("submit", (e) => {
+  e.preventDefault();
+  const v = Object.fromEntries(new FormData(e.target));
+  if (e.target.id === "newp" && v.n.trim()) {
+    const id = "p" + Date.now();
+    DB.profiles.push(profile(id, v.n.trim(), AVATARS[DB.profiles.length % AVATARS.length]));
+    DB.current = id;
+    save();
+    dlg.close();
+    current = null;
+    go("home");
+  }
+  if (e.target.id === "link") {
+    const k = vkey(current, +v.s, +v.e);
+    if (!v.u) {
+      delete DB.videos[k];
+      toast("Link removed");
+    } else if (/^https?:\/\//i.test(v.u)) {
+      DB.videos[k] = v.u;
+      toast("Video saved");
+    } else return toast("Use an http or https link");
+    save();
+    dlg.close();
+  }
+});
+document.addEventListener("keydown", (e) => {
+  const typing = /INPUT|TEXTAREA|SELECT/.test(e.target.tagName);
+  if (e.key === "Escape") {
+    if (dlg.open) {
+      dlg.close();
       return;
     }
-    if (e.key === "Escape" || e.key === "Backspace" || e.key === "BrowserBack" || e.key === "GoBack") {
-      e.preventDefault();
-      closeTvSearch();
+    if (closePlayer()) render();
+    setMenu(false);
+  } else if (e.key === "/" && !typing) {
+    e.preventDefault();
+    S = freshS();
+    go("search");
+    $("#q").focus();
+  } else if (e.key === "Enter" && e.target.id === "q") {
+    remember(S.q);
+    results();
+    e.target.blur();
+  }
+});
+addEventListener("scroll", () => $("#hd").classList.toggle("solid", scrollY > 30), { passive: true });
+route = location.hash.slice(1) || "home";
+render();
+
+/* Category tile pictures: one popular backdrop per genre, no repeats */
+const tileArt = {},
+  tileUsed = new Set();
+function fillTiles() {
+  document.querySelectorAll('.tile[data-go^="genre/"]:not([data-art])').forEach((el) => {
+    const g = el.dataset.go.slice(6);
+    if (!G[g]) return;
+    el.dataset.art = 1;
+    tileArt[g] ||= tmdb("/discover/movie", { with_genres: G[g][0], sort_by: "popularity.desc", "vote_count.gte": 500 }).then((d) => {
+      const m = d.results.find((r) => r.backdrop_path && !tileUsed.has(r.backdrop_path));
+      if (!m) return "";
+      tileUsed.add(m.backdrop_path);
+      return IMG + "w500" + m.backdrop_path;
+    });
+    tileArt[g]
+      .then((src) => {
+        if (src) el.insertAdjacentHTML("afterbegin", `<img alt="" loading="lazy" src="${src}">`);
+      })
+      .catch(() => {
+        delete tileArt[g];
+      });
+  });
+}
+new MutationObserver(fillTiles).observe(document.body, { childList: true, subtree: true });
+fillTiles();
+
+/* ========== Who's watching, create profile, avatars, kids mode ========== */
+const who = document.createElement("div");
+who.id = "who";
+who.innerHTML = `<video muted loop autoplay playsinline src="assets/who.mp4"></video><div id="wp"></div>`;
+document.body.append(who);
+let draft,
+  editing = false;
+const wp = () => who.querySelector("#wp");
+const face = (p) => (p.pic ? `<img alt="" src="${p.pic}">` : p.name ? `<i style="background:${p.color}">${esc(p.name[0].toUpperCase())}</i>` : `<i>?</i>`);
+function showWho() {
+  who.classList.add("on");
+  who.querySelector("video").play().catch(() => {});
+  document.body.style.overflow = "hidden";
+  wp().innerHTML = `<h2>Who's Watching?</h2><div class="pl">${DB.profiles.map((p) => `<button data-w="${editing ? "edit" : "pick"}" data-id="${p.id}"><span>${face(p)}</span>${editing ? "✎ " : ""}${esc(p.name)}${p.kids ? "<small>Kids</small>" : ""}</button>`).join("")}<button data-w="new"><span><i>+</i></span>New Profile</button></div><button class="wb" data-w="toggle">${editing ? "Done" : "Edit"}</button>`;
+}
+function hideWho() {
+  who.classList.remove("on");
+  who.querySelector("video").pause();
+  document.body.style.overflow = "";
+  editing = false;
+}
+function showForm() {
+  const d = draft;
+  wp().innerHTML = `<form id="pf"><h2>${d.id ? "Edit" : "Create"} Profile</h2><button type="button" class="pa" data-w="avatars">${face(d)}<b>✎</b></button>
+  <label>Profile Name<input name="n" required maxlength="14" value="${esc(d.name)}"></label>
+  <label class="kid"><span>Kids Mode<small>Shows mainly family and animation titles.</small></span><input type="checkbox" name="kids" ${d.kids ? "checked" : ""}></label>
+  <label>Birthdate (optional)<input type="date" name="birth" value="${d.birth || ""}"></label>
+  <label>Gender (optional)<select name="gender">${["", "Female", "Male", "Other"].map((g) => `<option value="${g}" ${d.gender === g ? "selected" : ""}>${g || "Prefer not to say"}</option>`).join("")}</select></label>
+  <p><small>Saved only in this browser. Under 18 turns on Kids Mode.</small></p>
+  <div class="two"><button class="wb p">Save</button><button type="button" class="wb" data-w="back">Cancel</button></div>
+  ${d.id && DB.profiles.length > 1 ? '<button type="button" class="wb" data-w="del">Delete profile</button>' : ""}</form>`;
+  who.scrollTop = 0;
+}
+function keepWhoForm() {
+  const f = who.querySelector("#pf");
+  if (!f) return;
+  Object.assign(draft, { name: f.n.value, kids: f.kids.checked, birth: f.birth.value, gender: f.gender.value });
+}
+const picBtn = (src) => `<button data-w="set" data-src="${src}"><img alt="" loading="lazy" src="${src}"></button>`;
+function showAvatars() {
+  const rows = draft.kids
+    ? [["Cartoons", "tv", { with_genres: 16, with_networks: 56 }], ["Family films", "movie", { with_genres: 10751 }]]
+    : [["Cartoons", "tv", { with_genres: 16, with_networks: 56 }], ["Family films", "movie", { with_genres: 10751 }], ["Action", "movie", { with_genres: 28 }], ["Series", "tv", { with_genres: 18 }]];
+  wp().innerHTML = `<h2>Choose an Avatar</h2><h3>Favourites</h3><div class="avr">${(draft.kids ? PICS.slice(0, 4) : PICS).map(picBtn).join("")}</div>${rows.map((r, i) => `<h3>${r[0]}</h3><div class="avr" id="av${i}"></div>`).join("")}<button class="wb" data-w="form">Skip</button>`;
+  rows.forEach(([, t, q], i) =>
+    tmdb("/discover/" + t, { ...q, sort_by: "popularity.desc" })
+      .then((r) => {
+        const el = who.querySelector("#av" + i);
+        if (el) el.innerHTML = r.results.filter((x) => x.poster_path).map((x) => picBtn(IMG + "w342" + x.poster_path)).join("");
+      })
+      .catch(() => {})
+  );
+}
+function enterProfile(id) {
+  DB.current = id;
+  save();
+  hideWho();
+  current = null;
+  try {
+    sessionStorage.setItem("who", "1");
+  } catch (e) {}
+  go("home");
+}
+who.addEventListener("click", (e) => {
+  e.stopPropagation();
+  const b = e.target.closest("[data-w]");
+  if (!b) return;
+  const { w, id, src } = b.dataset;
+  if (w === "pick") enterProfile(id);
+  else if (w === "toggle") {
+    editing = !editing;
+    showWho();
+  } else if (w === "new") {
+    draft = { name: "", kids: false, gender: "" };
+    showForm();
+  } else if (w === "edit") {
+    draft = { ...DB.profiles.find((p) => p.id === id) };
+    showForm();
+  } else if (w === "avatars") {
+    keepWhoForm();
+    showAvatars();
+  } else if (w === "set") {
+    draft.pic = src;
+    showForm();
+  } else if (w === "form") showForm();
+  else if (w === "back") showWho();
+  else if (w === "del" && b.dataset.sure) {
+    DB.profiles = DB.profiles.filter((p) => p.id !== draft.id);
+    if (DB.current === draft.id) DB.current = DB.profiles[0].id;
+    save();
+    showWho();
+  } else if (w === "del") {
+    b.dataset.sure = 1;
+    b.textContent = "Tap again to delete";
+  }
+});
+who.addEventListener("submit", (e) => {
+  e.preventDefault();
+  e.stopPropagation();
+  keepWhoForm();
+  const name = draft.name.trim();
+  if (!name) return;
+  if (draft.birth && (Date.now() - new Date(draft.birth)) / 31557600000 < 18) draft.kids = true;
+  let p = DB.profiles.find((x) => x.id === draft.id);
+  if (!p) {
+    p = profile("p" + Date.now(), name, AVATARS[DB.profiles.length % AVATARS.length]);
+    DB.profiles.push(p);
+  }
+  const { id, ...rest } = draft;
+  Object.assign(p, rest, { name });
+  save();
+  showWho();
+});
+acts.profiles = () => {
+  setMenu(false);
+  showWho();
+};
+let seenWho;
+try {
+  seenWho = sessionStorage.getItem("who");
+} catch (e) {}
+if (!seenWho) showWho();
+
+/* ========== TV mode: remote navigation and on-screen search keyboard ========== */
+let tvOn;
+try {
+  tvOn = localStorage.getItem("tv");
+} catch (e) {}
+tvOn = tvOn == null ? /TV|AFT|BRAVIA|Web0S|Tizen|CrKey/.test(navigator.userAgent) : tvOn === "1";
+const SEL = 'button,a[href],input,select,[tabindex]:not([tabindex="-1"])';
+const scope = () => (who.classList.contains("on") ? wp() : dlg.open ? dlg : $("#drawer").classList.contains("on") ? $("#drawer") : document.body);
+const usable = () =>
+  [...scope().querySelectorAll(SEL)].filter(
+    (e) => e.getClientRects().length && !e.disabled && getComputedStyle(e).visibility !== "hidden" && (scope() !== document.body || !e.closest("#who,#drawer"))
+  );
+function focusEl(e) {
+  e.focus({ preventScroll: true });
+  e.scrollIntoView({ block: "center", inline: "center", behavior: "smooth" });
+}
+function move(dir) {
+  const all = usable(),
+    cur = document.activeElement;
+  if (!all.includes(cur)) {
+    if (all[0]) focusEl(all[0]);
+    return;
+  }
+  const a = cur.getBoundingClientRect(),
+    h = dir === "Left" || dir === "Right",
+    sign = dir === "Left" || dir === "Up" ? -1 : 1;
+  let best,
+    score = Infinity;
+  for (const e of all) {
+    if (e === cur) continue;
+    const b = e.getBoundingClientRect();
+    const dx = b.x + b.width / 2 - a.x - a.width / 2,
+      dy = b.y + b.height / 2 - a.y - a.height / 2;
+    if ((h ? dx : dy) * sign <= 4) continue;
+    const gap = h ? Math.max(0, b.top - a.bottom, a.top - b.bottom) : Math.max(0, b.left - a.right, a.left - b.right);
+    if (h && gap > 0 && !!e.closest("#res") === !!cur.closest("#res")) continue;
+    const n = Math.abs(h ? dx : dy) + gap * 3 + Math.abs(h ? dy : dx) * 0.2;
+    if (n < score) {
+      score = n;
+      best = e;
     }
-    return;
   }
-  if (isField) {
-    if (e.key === "Escape") e.target.blur();
-    return;
-  }
+  if (best) focusEl(best);
+}
+document.addEventListener("keydown", (e) => {
+  if (!tvOn || ($("#player").getClientRects().length && $("#player").childElementCount)) return;
+  const t = e.target,
+    text = t.tagName === "INPUT" && !t.readOnly && t.type !== "checkbox";
   if (e.key.startsWith("Arrow")) {
-    if (spatialMove(e.key, document)) {
+    if (text && /Left|Right/.test(e.key)) return;
+    e.preventDefault();
+    move(e.key.slice(5));
+  } else if (e.key === "Enter" && t.type === "checkbox") {
+    e.preventDefault();
+    t.click();
+  } else if ((e.key === "Backspace" && !text) || e.key === "GoBack") {
+    e.preventDefault();
+    if (dlg.open) dlg.close();
+    else if (!who.classList.contains("on")) history.back();
+  }
+});
+function tvDress() {
+  const pl = who.querySelector("#wp .pl");
+  if (pl && !who.querySelector("#tvb")) {
+    const b = document.createElement("button");
+    b.id = "tvb";
+    b.className = "wb";
+    b.textContent = "TV mode: " + (tvOn ? "On" : "Off");
+    b.onclick = (ev) => {
+      ev.stopPropagation();
+      tvOn = !tvOn;
+      try {
+        localStorage.setItem("tv", tvOn ? "1" : "0");
+      } catch (e) {}
+      document.body.classList.toggle("tv", tvOn);
+      b.textContent = "TV mode: " + (tvOn ? "On" : "Off");
+    };
+    wp().append(b);
+  }
+  const box = document.querySelector(".page.search .sbox");
+  if (box) {
+    const q = $("#q");
+    q.readOnly = tvOn;
+    if (tvOn && !$("#kb")) {
+      const k = document.createElement("div");
+      k.id = "kb";
+      k.innerHTML = [..."abcdefghijklmnopqrstuvwxyz1234567890", "Space", "Delete", "Clear"].map((c) => `<button data-k="${c}">${c}</button>`).join("");
+      k.onclick = (ev) => {
+        const c = ev.target.dataset.k;
+        if (!c) return;
+        ev.stopPropagation();
+        S.q = c === "Delete" ? S.q.slice(0, -1) : c === "Clear" ? "" : S.q + (c === "Space" ? " " : c);
+        q.value = S.q;
+        clearTimeout(typeT);
+        typeT = setTimeout(results, 350);
+      };
+      box.after(k);
+    } else if (!tvOn) $("#kb")?.remove();
+  }
+  if (tvOn && (!document.activeElement || document.activeElement === document.body || !document.activeElement.getClientRects().length)) {
+    const f = usable()[0];
+    if (f) f.focus({ preventScroll: true });
+  }
+}
+document.body.classList.toggle("tv", tvOn);
+new MutationObserver(tvDress).observe(document.body, { childList: true, subtree: true });
+tvDress();
+
+/* TV remote buttons: Back, play/pause, rewind, forward, menu and search (Samsung, LG, Android TV codes) */
+addEventListener(
+  "keydown",
+  (e) => {
+    if (!tvOn) return;
+    const k = e.key,
+      c = e.keyCode,
+      v = $("#player video");
+    const open = $("#player").childElementCount && $("#player").getClientRects().length;
+    const back = c === 10009 || c === 461 || k === "GoBack" || k === "BrowserBack" || (open && (k === "Escape" || k === "Backspace"));
+    const toggle = k === "MediaPlayPause" || c === 10252 || c === 179;
+    let used = true;
+    if (back) {
+      if (open) {
+        closePlayer();
+        render();
+      } else if (dlg.open) dlg.close();
+      else if ($("#drawer").classList.contains("on")) setMenu(false);
+      else if (who.classList.contains("on")) {
+        if (wp().querySelector("#pf,.avr")) showWho();
+        else used = false;
+      } else if (route !== "home") history.back();
+      else used = false;
+    } else if (v && (toggle || k === "MediaPlay" || c === 415 || k === "MediaPause" || c === 19)) (k === "MediaPlay" || c === 415 || (toggle && v.paused)) ? v.play() : v.pause();
+    else if (v && (k === "MediaRewind" || c === 412)) v.currentTime -= 10;
+    else if (v && (k === "MediaFastForward" || c === 417)) v.currentTime += 10;
+    else if (!open && !who.classList.contains("on") && (k === "ContextMenu" || c === 403)) setMenu(!$("#drawer").classList.contains("on"));
+    else if (!open && !who.classList.contains("on") && (k === "BrowserSearch" || c === 406)) go("search");
+    else used = false;
+    if (used) {
       e.preventDefault();
-      tvNavUsed = true;
+      e.stopImmediatePropagation();
     }
-  } else if (e.key === "Escape" || e.key === "Backspace" || e.key === "BrowserBack" || e.key === "GoBack") {
-    if (location.hash && location.hash !== "#/" && location.hash !== "#") {
-      e.preventDefault();
-      history.back();
-    }
+  },
+  true
+);
+
+/* ========== more avatars: creators, extra genres, own photo ========== */
+const CREATORS = ["Christopher Nolan", "Steven Spielberg", "Greta Gerwig", "James Cameron", "Hayao Miyazaki", "Quentin Tarantino", "Tim Burton", "Peter Jackson", "Denis Villeneuve", "Guillermo del Toro", "Martin Scorsese", "Jordan Peele", "James Gunn", "J.K. Rowling", "Stan Lee", "The Duffer Brothers", "Matt Duffer", "Ross Duffer", "Vince Gilligan", "Rebecca Sugar"];
+const baseAvatars = showAvatars;
+showAvatars = function () {
+  baseAvatars();
+  const end = wp().lastElementChild,
+    kids = draft.kids;
+  const row = (title, id) => {
+    end.insertAdjacentHTML("beforebegin", `<h3>${title}</h3><div class="avr" id="${id}"></div>`);
+    return who.querySelector("#" + id);
+  };
+  wp().querySelector("h2").insertAdjacentHTML("afterend", '<label class="wb up">Upload your photo<input id="up" type="file" accept="image/*" hidden></label>');
+  const fill = (el, list) => el.insertAdjacentHTML("beforeend", list.filter(Boolean).map((p) => picBtn(IMG + "w342" + p)).join(""));
+  if (!kids) {
+    const el = row("Creators", "cr");
+    CREATORS.forEach((n) =>
+      tmdb("/search/person", { query: n, include_adult: false })
+        .then((r) => fill(el, [r.results[0]?.profile_path]))
+        .catch(() => {})
+    );
   }
+  const moreAv = [["Anime", "tv", { with_genres: 16, with_original_language: "ja" }], ["Animated films", "movie", { with_genres: 16 }], ["Kids shows", "tv", { with_genres: 10762 }]];
+  if (!kids) moreAv.push(["Fantasy", "movie", { with_genres: 14 }], ["Sci-Fi", "movie", { with_genres: 878 }], ["Comedy", "movie", { with_genres: 35 }], ["Adventure", "movie", { with_genres: 12 }]);
+  moreAv.forEach(([title, t, q], i) => {
+    const el = row(title, "mo" + i);
+    [1, 2].forEach((page) =>
+      tmdb("/discover/" + t, { ...q, page, sort_by: "popularity.desc", include_adult: false, "vote_count.gte": 100 })
+        .then((r) => fill(el, r.results.map((x) => x.poster_path)))
+        .catch(() => {})
+    );
+  });
+};
+who.addEventListener("change", (e) => {
+  const f = e.target.id === "up" && e.target.files[0];
+  if (!f) return;
+  const im = new Image(),
+    u = URL.createObjectURL(f);
+  im.onload = () => {
+    const c = document.createElement("canvas"),
+      d = Math.min(im.width, im.height);
+    c.width = c.height = 220;
+    c.getContext("2d").drawImage(im, (im.width - d) / 2, (im.height - d) / 2, d, d, 0, 0, 220, 220);
+    URL.revokeObjectURL(u);
+    draft.pic = c.toDataURL("image/jpeg", 0.85);
+    showForm();
+  };
+  im.onerror = () => toast("Could not read that photo");
+  im.src = u;
 });
-
-/* ────────────────────────── router ────────────────────────── */
-
-function parseHash() {
-  const raw = location.hash.replace(/^#/, "") || "/";
-  const [path, query = ""] = raw.split("?");
-  return { path, params: new URLSearchParams(query) };
-}
-
-function focusForTv() {
-  if (!tvNavUsed && !document.body.classList.contains("tv")) return;
-  if (tvSearchOpen) return;
-  tvNavUsed = false;
-  const target =
-    document.querySelector("#view .hero .btn-primary") ||
-    document.querySelector("#view .d-actions .btn-primary") ||
-    document.querySelector("#view .card") ||
-    document.querySelector("#view select") ||
-    document.querySelector("#nav .tab.on") ||
-    document.querySelector("#side a.on");
-  if (target) focusEl(target);
-}
-
-async function route() {
-  const { path, params } = parseHash();
-  const seg = path.split("/").filter(Boolean);
-
-  if (seg[0] === "watch") {
-    openPlayer(seg[1] || "", params);
-    return;
-  }
-
-  if (P.open && P.ctx?.fromTv) tvNavUsed = true;
-  closePlayer();
-  window.scrollTo(0, 0);
-
-  if (!seg.length) {
-    await renderHome();
-    focusForTv();
-    return;
-  }
-  if (seg[0] === "browse") {
-    await renderBrowse(seg[1] || "movie", params);
-    focusForTv();
-    return;
-  }
-  if (seg[0] === "search") {
-    const q = params.get("q") || "";
-    if (!q && document.body.classList.contains("tv")) {
-      openTvSearch("");
-      return;
-    }
-    $("#searchInput").value = q;
-    await renderSearch(q);
-    focusForTv();
-    return;
-  }
-  if (seg[0] === "title") {
-    await renderTitle(seg[1] || "");
-    focusForTv();
-    return;
-  }
-  if (seg[0] === "mylist") {
-    await renderMyList();
-    focusForTv();
-    return;
-  }
-  await renderHome();
-  focusForTv();
-}
-
-window.addEventListener("hashchange", route);
-window.addEventListener("scroll", () => {
-  if (P.open) return;
-  topbar.classList.toggle("solid", window.scrollY > 30);
-});
-
-$("#searchForm").addEventListener("submit", (e) => {
-  e.preventDefault();
-  const q = $("#searchInput").value.trim();
-  if (q) location.hash = `#/search?q=${encodeURIComponent(q)}`;
-});
-$("#topSearchBtn").addEventListener("click", () => {
-  $("#searchForm").classList.toggle("open");
-  $("#searchInput").focus();
-});
-
-/* display mode + TV rail + remote wiring */
-const savedDisplay = LS.read(LS_DISPLAY, null);
-setDisplayMode(savedDisplay === "tv" || (!savedDisplay && isSmartTvUa()) ? "tv" : "pc", { persist: false, focus: false });
-deviceBtns.forEach((b) => b.addEventListener("click", () => setDisplayMode(b.dataset.mode)));
-$("#sidePcBtn")?.addEventListener("click", () => {
-  setDisplayMode("pc", { focus: false });
-  deviceBtns.find((b) => b.dataset.mode === "pc")?.focus();
-});
-$("#sideSurprise")?.addEventListener("click", (e) => {
-  e.preventDefault();
-  surpriseMe();
-});
-$("#sideSearch")?.addEventListener("click", (e) => {
-  e.preventDefault();
-  openTvSearch("");
-});
-$("#side")?.addEventListener("click", (e) => {
-  const a = e.target.closest("a");
-  if (a && a.id !== "sideSearch") closeTvSearch(false);
-});
-$("#rem")?.querySelectorAll("[data-rem]").forEach((b) => {
-  b.addEventListener("click", () => remoteAct(b.dataset.rem));
-});
-
-if (EMBED) {
-  document.documentElement.classList.add("embed");
-  document.body.classList.add("embed");
-  const params = new URLSearchParams({ se: String(EMBED.se), ep: String(EMBED.ep) });
-  const mb = new URLSearchParams(location.search).get("mb");
-  if (mb) params.set("mb", mb);
-  openPlayer(EMBED.slug, params);
-} else {
-  route();
-}

@@ -17,64 +17,58 @@
  * Requires TMDB_API_KEY (v3 key) or TMDB_ACCESS_TOKEN (v4 bearer) in env.
  */
 
+import { getGuestToken } from "./token.js";
+import {
+  mbDetail,
+  mbSeasonInfo,
+  mbSearchMobile,
+  mbSearchMobileResult,
+} from "./mb.js";
+
 const TMDB_BASE_DEFAULT = "https://api.themoviedb.org/3";
 const TMDB_IMG = "https://image.tmdb.org/t/p";
-const H5_API = "https://movieboxhd.net";
+const H5_API = "https://moviebox.ph";
 const UA =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
 const ANIME_GENRE = 16;
 
-/* MovieBox guest bearer token — needed for the search endpoint. */
-const MB_GUEST_TOKEN =
-  "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJ1aWQiOjIwMzU3MjQ1NTkwMDU0MDkyODgsImF0cCI6MywiZXh0IjoiMTc5NzQxNzM4NyIsImV4cCI6MTgwNTE5MzM4NywiaWF0IjoxNzk3NDE3MDg3fQ.pPYI3El_8HnyL_0NGveezumU6ySFveEEVKcfUEYIwo0";
-
-function mbToken(env) {
-  const e = env || globalThis.process?.env || {};
-  return (e.MB_TOKEN || "").trim() || MB_GUEST_TOKEN;
-}
-
 const searchCache = new Map();
 
-async function mbSearch(keyword, env, page = 1, subjectType = 0) {
+async function mbSearchResult(keyword, env, page = 1, subjectType = 0) {
   const q = String(keyword || "").trim();
-  if (!q) return [];
+  if (!q) return { items: [], limited: false };
   const cacheKey = `${subjectType}|${page}|${q}`;
   const hit = searchCache.get(cacheKey);
-  if (hit && Date.now() - hit.at < 10 * 60 * 1000) return hit.items;
+  if (hit && Date.now() - hit.at < 10 * 60 * 1000) return { items: hit.items, limited: false };
 
-  const res = await fetch(`${H5_API}/wefeed-h5api-bff/subject/search`, {
-    method: "POST",
-    headers: {
-      "User-Agent": UA,
-      "Content-Type": "application/json",
-      Referer: "https://movieboxhd.net/",
-      Authorization: `Bearer ${mbToken(env)}`,
-      "X-Request-Lang": "en",
-      "X-Client-Info": '{"timezone":"UTC"}',
-      "x-no-high-risk-restrict": "0",
-    },
-    body: JSON.stringify({ keyword: q, page, perPage: 36, subjectType }),
-  });
-  if (!res.ok) return [];
-
-  const body = await res.json();
-  const items = (body?.data?.items || [])
-    .filter((i) => i.detailPath && i.title)
+  const rawRes = await mbSearchMobileResult(q, page, 20, subjectType, env).catch(() => ({
+    ok: false,
+    items: [],
+    limited: false,
+  }));
+  const raw = rawRes.items || [];
+  const items = raw
+    .filter((i) => i.subjectId && i.title)
     .map((i) => {
       const norm = normalize(i.title);
       return {
         title: i.title,
-        slug: i.detailPath,
-        subjectId: i.subjectId ? String(i.subjectId) : null,
+        slug: String(i.subjectId),
+        subjectId: String(i.subjectId),
         subjectType: i.subjectType,
         year: String(i.releaseDate || "").slice(0, 4),
         norm,
         words: norm.split(" ").filter(Boolean),
       };
     });
-  searchCache.set(cacheKey, { at: Date.now(), items });
-  return items;
+  if (items.length) searchCache.set(cacheKey, { at: Date.now(), items });
+  return { items, limited: !!rawRes.limited };
+}
+
+async function mbSearch(keyword, env, page = 1, subjectType = 0) {
+  const res = await mbSearchResult(keyword, env, page, subjectType);
+  return res.items;
 }
 
 /* ────────────────────────────── credentials ────────────────────────────── */
@@ -247,6 +241,26 @@ async function browse(params, env) {
     total_results: data.total_results || 0,
     movies: (data.results || []).map((r) => mapItem(r, mediaType)),
   };
+}
+
+/* Raw TMDB passthrough used by the Banoit UI shell. Only read-only GET paths
+ * are allowed; the API key stays server-side. */
+const RAW_PATH_RE = /^\/[a-z0-9_./-]+$/i;
+
+async function raw(params, env) {
+  const p = String(params.get("path") || "").trim();
+  if (!p || !RAW_PATH_RE.test(p) || p.includes("..") || p.includes("//")) {
+    const err = new Error("Invalid TMDB path");
+    err.status = 400;
+    throw err;
+  }
+  const query = {};
+  for (const [k, v] of params.entries()) {
+    if (k === "path") continue;
+    query[k] = v;
+  }
+  if (!query.language) query.language = "en-US";
+  return tmdb(p, query, env);
 }
 
 async function trending(params, env) {
@@ -426,8 +440,8 @@ async function movieboxIndex(env) {
     };
 
     for (const op of ops) {
-      for (const s of op.subjects || []) push(s.title || s.name, s.detailPath);
-      for (const b of op.banner?.items || []) push(b.title, b.detailPath);
+      for (const s of op.subjects || []) push(s.title || s.name, s.subjectId ? String(s.subjectId) : s.detailPath);
+      for (const b of op.banner?.items || []) push(b.title, b.subjectId ? String(b.subjectId) : b.detailPath);
     }
 
     indexCache.items = items;
@@ -541,30 +555,58 @@ function matchScore(queryNorm, queryWords, item, year) {
   } else if (year && String(item.slug || "").includes(String(year))) {
     score += 0.03;
   }
+  // Prefer the original release over a language-dub/version variant when both exist.
+  if (
+    /\[[^\]]*(?:hindi|tamil|telugu|bengali|urdu|punjabi|malayalam|kannada|marathi|gujarati|french|fran[cç]aise|spanish|espa[nñ]ol|english|indonesian|malay|filipino|tagalog|thai|vietnamese|korean|japanese|portuguese|russian|arabic|turkish|german|italian|polish|dub|sub|version)[^\]]*\]/i.test(
+      item.title || ""
+    )
+  ) {
+    score *= 0.94;
+  }
   return Math.max(0, Math.min(1, score));
 }
 
+async function resolveSubjectId(slug, env) {
+  const raw = String(slug || "").trim();
+  if (/^\d+$/.test(raw)) return raw;
+  // Legacy detailPath slug (title-<shortId>): look the title up on the
+  // signed search endpoint and take the closest match.
+  const guess = raw.replace(/-[A-Za-z0-9]{6,}$/, "").replace(/-/g, " ").trim();
+  if (!guess) return null;
+  const normGuess = normalize(guess);
+  const hits = await mbSearchMobile(guess, 1, 20, 0, env).catch(() => []);
+  const exact = hits.find((h) => normalize(h.title) === normGuess);
+  const best = exact || hits[0];
+  return best?.subjectId ? String(best.subjectId) : null;
+}
+
 async function movieboxSubject(detailPath, env) {
-  const cached = subjectCache.get(detailPath);
+  const cacheKey = String(detailPath || "");
+  const cached = subjectCache.get(cacheKey);
   if (cached && Date.now() - cached.at < 10 * 60 * 1000) return cached.value;
 
-  const res = await fetch(
-    `${H5_API}/wefeed-h5api-bff/detail?detailPath=${encodeURIComponent(detailPath)}`,
-    { headers: { "User-Agent": UA, accept: "application/json", Referer: "https://movieboxhd.net/" } }
-  );
-  if (!res.ok) throw new Error(`MovieBox detail ${res.status}`);
-  const body = await res.json();
-  const data = body?.data || {};
-  const resource = data.resource || {};
-  const subject = data.subject || {};
-  const subjectId = subject.subjectId || data.subjectId || resource.id || null;
+  const subjectId = await resolveSubjectId(cacheKey, env);
+  if (!subjectId) throw new Error("MovieBox subject not found");
+  const data = await mbDetail(subjectId, env);
+  if (!data) throw new Error("MovieBox detail failed");
+
+  let seasons = [];
+  if (Number(data.subjectType) === 2 || data.seNum || data.season) {
+    const info = await mbSeasonInfo(subjectId, env).catch(() => null);
+    seasons = (info?.seasons || []).map((s) => ({
+      season: s.se,
+      episode_count: s.maxEp || 0,
+    }));
+  }
+
+  const resolvedId = data.subjectId ? String(data.subjectId) : subjectId;
   const value = {
-    subjectId: subjectId ? String(subjectId) : null,
-    seasons: (resource.seasons || []).map((s) => ({ season: s.se, episode_count: s.maxEp || 0 })),
-    dubs: subject.dubs || [],
-    title: subject.title || null,
+    subjectId: resolvedId,
+    seasons,
+    dubs: data.dubs || [],
+    title: data.title || null,
   };
-  subjectCache.set(detailPath, { at: Date.now(), value });
+  subjectCache.set(cacheKey, { at: Date.now(), value });
   return value;
 }
 
@@ -576,15 +618,16 @@ const MB_CHANNELS = { movie: 1, tv: 2, anime: 1006 };
 const listCache = new Map();
 const listPending = new Map();
 
-function mbHeaders(env) {
+async function mbHeaders(env, force = false) {
+  const token = await getGuestToken(env, force);
   return {
     "User-Agent": UA,
     accept: "application/json",
-    Referer: "https://movieboxhd.net/",
+    Referer: `${H5_API}/`,
     "X-Request-Lang": "en",
     "X-Client-Info": '{"timezone":"UTC"}',
     "x-no-high-risk-restrict": "0",
-    Authorization: `Bearer ${mbToken(env)}`,
+    Authorization: `Bearer ${token}`,
   };
 }
 
@@ -594,22 +637,26 @@ async function mbFilterPage(opts, env) {
     if (v === undefined || v === null || v === "") continue;
     qs.set(k, String(v));
   }
-  const res = await fetch(`${H5_API}/wefeed-h5api-bff/filter?${qs.toString()}`, {
-    headers: mbHeaders(env),
-  });
-  if (!res.ok) return [];
-  const body = await res.json();
-  return body?.data?.subjectList?.items || [];
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const headers = await mbHeaders(env, attempt > 0);
+    if (!headers.Authorization || headers.Authorization === "Bearer ") return [];
+    const res = await fetch(`${H5_API}/wefeed-h5api-bff/filter?${qs.toString()}`, { headers });
+    if ((res.status === 429 || res.status === 401) && attempt === 0) continue;
+    if (!res.ok) return [];
+    const body = await res.json();
+    return body?.data?.subjectList?.items || [];
+  }
+  return [];
 }
 
 function asIndexItem(raw) {
-  if (!raw?.detailPath || !raw.title) return null;
+  if (!raw?.subjectId || !raw.title) return null;
   const norm = normalize(raw.title);
   if (!norm) return null;
   return {
     title: raw.title,
-    slug: raw.detailPath,
-    subjectId: raw.subjectId ? String(raw.subjectId) : null,
+    slug: String(raw.subjectId),
+    subjectId: String(raw.subjectId),
     subjectType: raw.subjectType,
     year: String(raw.releaseDate || "").slice(0, 4),
     norm,
@@ -679,17 +726,17 @@ async function catalog(params, env) {
   );
 
   const items = raw
-    .filter((i) => i.detailPath && i.title)
+    .filter((i) => i.subjectId && i.title)
     .map((i) => ({
       title: i.title,
-      slug: i.detailPath,
-      subject_id: i.subjectId ? String(i.subjectId) : null,
+      slug: String(i.subjectId),
+      subject_id: String(i.subjectId),
       type: i.subjectType === 2 ? "tv" : "movie",
       year: String(i.releaseDate || "").slice(0, 4) || null,
       genre: i.genre || null,
       rating: i.imdbRatingValue || null,
       poster_url: i.cover?.url ? `/api/img?url=${encodeURIComponent(i.cover.url)}` : null,
-      watch: `/watch/${i.subjectId}?detail_path=${encodeURIComponent(i.detailPath)}&se=0&ep=0`,
+      watch: `/watch/${i.subjectId}?detail_path=${i.subjectId}&se=0&ep=0`,
     }));
 
   return {
@@ -730,20 +777,21 @@ async function resolveSlug(slug, type, se, ep, env, poster) {
     return { available: false, reason: "subject_not_found", match: { slug } };
   }
   const realSeasons = subject.seasons.filter((s) => s.episode_count > 0);
-  const query = new URLSearchParams({ detail_path: slug, se: String(se), ep: String(ep) });
+  const sid = String(subject.subjectId);
+  const query = new URLSearchParams({ detail_path: sid, se: String(se), ep: String(ep) });
   return {
     available: true,
     source: "moviebox",
     manual: true,
-    match: { name: subject.title || slug, slug, score: 1, candidates: [] },
-    subject_id: subject.subjectId,
-    detail_path: slug,
+    match: { name: subject.title || slug, slug: sid, score: 1, candidates: [] },
+    subject_id: sid,
+    detail_path: sid,
     is_series: realSeasons.length > 0,
     seasons: realSeasons,
     dubs: subject.dubs,
     poster_url: poster || null,
-    watch: `/watch/${subject.subjectId}?${query.toString()}`,
-    stream_api: `/api/stream/${subject.subjectId}?${query.toString()}`,
+    watch: `/watch/${sid}?${query.toString()}`,
+    stream_api: `/api/stream/${sid}?${query.toString()}`,
   };
 }
 
@@ -814,27 +862,53 @@ async function play(params, env) {
   variants.add(titleText.replace(/[^\p{L}\p{N} ]+/gu, " ").replace(/\s+/g, " ").trim());
   const searchQueries = [...variants].filter(Boolean);
 
-  const [searchHits, ...yearPools] = await Promise.all([
-    Promise.all(
-      searchQueries.flatMap((q) =>
-        [mbSearch(q, env, 1, subjectType), mbSearch(q, env, 2, subjectType), mbSearch(q, env, 1, 0)].map((p) =>
-          p.catch(() => [])
-        )
-      )
-    ).then((r) => r.flat()),
-    ...(year ? channels.map((c) => mbYearPool(c, year, env).catch(() => [])) : []),
-  ]);
+  // The signed mobile search endpoint caps calls (20/window), so spend the
+  // budget carefully: one full-title lookup (subjectType 0 returns every
+  // type), then at most two spelling fallbacks only if the match is weak.
+  const searchHits = [];
+  let searchLimited = false;
+  let searchTried = 0;
+  const runSearch = async (q) => {
+    if (!q || searchLimited || searchTried >= 3) return [];
+    searchTried++;
+    const res = await mbSearchResult(q, env, 1, 0).catch(() => ({ items: [], limited: false }));
+    if (res.limited) searchLimited = true;
+    searchHits.push(...res.items);
+    return res.items;
+  };
 
-  let pools = [...searchHits, ...yearPools.flat()];
+  await runSearch(titleText);
+  let pools = [...searchHits];
   let ranked = rank(pools);
+
+  if ((ranked[0]?.score || 0) < 0.7) {
+    for (const q of searchQueries.slice(1)) {
+      if (searchLimited || searchTried >= 3) break;
+      const items = await runSearch(q);
+      if (!items.length) continue;
+      pools.push(...items);
+      ranked = rank(pools);
+      if ((ranked[0]?.score || 0) >= 0.7) break;
+    }
+  }
+
+  // Fallback to MovieBox's public filter index when keyword search misses
+  // (e.g. restricted search quota or an oddly formatted release).
+  if ((ranked[0]?.score || 0) < 0.7) {
+    const yearPools = year
+      ? await Promise.all(channels.map((c) => mbYearPool(c, year, env, 4).catch(() => [])))
+      : [];
+    pools = [...pools, ...yearPools.flat()];
+    ranked = rank(pools);
+  }
 
   // Widen the net: neighbouring release years and the channel front rows.
   // MovieBox dates re-releases differently, so +/-1 year catches a lot.
   if ((ranked[0]?.score || 0) < 0.7) {
     const years = year ? [Number(year) - 1, Number(year) + 1].filter((y) => y > 1900) : [];
     const [channelPools, ...nearPools] = await Promise.all([
-      Promise.all(channels.map((c) => mbChannelPool(c, env).catch(() => []))),
-      ...years.flatMap((y) => channels.map((c) => mbYearPool(c, String(y), env).catch(() => []))),
+      Promise.all(channels.map((c) => mbChannelPool(c, env, 4).catch(() => []))),
+      ...years.flatMap((y) => channels.map((c) => mbYearPool(c, String(y), env, 3).catch(() => []))),
     ]);
     pools = [...pools, ...channelPools.flat(), ...nearPools.flat()];
     ranked = rank(pools);
@@ -865,7 +939,7 @@ async function play(params, env) {
     };
   }
 
-  const detailPath = best.item.slug;
+  const detailPath = subject.subjectId;
   const realSeasons = subject.seasons.filter((s) => s.episode_count > 0);
   const query = new URLSearchParams({ detail_path: detailPath, se: String(se), ep: String(ep) });
 
@@ -913,6 +987,7 @@ function tmdbJson(body, status = 200) {
 export async function handleTMDb(pathname, params, env) {
   try {
     if (pathname === "/tmdb/home") return tmdbJson(await home(params, env));
+    if (pathname === "/tmdb/raw") return tmdbJson(await raw(params, env));
     if (pathname === "/tmdb/trending") return tmdbJson(await trending(params, env));
     if (pathname === "/tmdb/browse") return tmdbJson(await browse(params, env));
     if (pathname === "/tmdb/search") return tmdbJson(await search(params, env));

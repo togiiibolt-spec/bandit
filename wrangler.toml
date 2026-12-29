@@ -5,10 +5,11 @@ compatibility_flags = ["nodejs_compat"]
 
 [vars]
 TMDB_API_KEY = "e82d9bc7d75fda06a3f4fecf141ddd59"
+BANDIT_VERCEL_PROXY = "1"
 
 # Static UI from public/; API routes hit the Worker first.
 [assets]
 directory = "./public"
 binding = "ASSETS"
 not_found_handling = "single-page-application"
-run_worker_first = ["/tmdb/*", "/api/*", "/watch/*"]
+run_worker_first = ["/tmdb/*", "/api/*", "/watch/*", "/dash/*"]

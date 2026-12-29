@@ -7,10 +7,21 @@
  */
 
 import { handleTMDb } from "./tmdb.js";
+import { getGuestToken } from "./token.js";
+import {
+  mbCaptions,
+  mbDebug,
+  mbDetail,
+  mbPlayInfoV2,
+  mbResourcesV2,
+  mbSearchMobile,
+  mbSeasonInfo,
+} from "./mb.js";
 
-const BASE_URL = "https://movieboxhd.net";
-const H5_API = "https://movieboxhd.net";
+const BASE_URL = "https://moviebox.ph";
+const H5_API = "https://moviebox.ph";
 const DEFAULT_DOMAIN = "https://mzfi.me";
+const VERCEL_ORIGIN = "https://bandit-ten.vercel.app";
 const UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
 const CORS = {
@@ -25,6 +36,18 @@ const CORS = {
 // Router
 // ══════════════════════════════════════════════════════════════════
 
+const VERCEL_PATHS = ["/tmdb/", "/api/", "/watch/", "/dash/"];
+
+async function proxyToVercel(request, url) {
+  const target = new URL(url.pathname + url.search, VERCEL_ORIGIN);
+  const headers = new Headers(request.headers);
+  headers.delete("host");
+  const method = request.method.toUpperCase();
+  const init = { method, headers, redirect: "manual" };
+  if (method !== "GET" && method !== "HEAD" && request.body) init.body = request.body;
+  return fetch(target, init);
+}
+
 export default {
   async fetch(request, env) {
     if (request.method === "OPTIONS") {
@@ -34,9 +57,18 @@ export default {
     const url = new URL(request.url);
     const p = url.pathname.replace(/\/+$/, "") || "/";
 
+    // Cloudflare's egress gets 429 from MovieBox; Vercel's does not. Forward
+    // every API call to the Vercel deployment and stream the reply back. Only
+    // the Cloudflare Worker sets BANDIT_VERCEL_PROXY, so Node/Vercel handle
+    // routes locally instead of proxying to themselves.
+    if (env?.BANDIT_VERCEL_PROXY === "1" && VERCEL_PATHS.some((prefix) => url.pathname.startsWith(prefix))) {
+      return proxyToVercel(request, url);
+    }
+
     try {
       // ── TMDB catalog (discovery, search, details, play bridge) ──
       if (p.startsWith("/tmdb/")) return handleTMDb(p, url.searchParams, env);
+      if (p === "/api/diag") return json(await mbDebug(env));
 
       // ── Home ──────────────────────────────────────────────
       if (p === "/") return handleRoot();
@@ -106,6 +138,22 @@ export default {
 
       m = p.match(/^\/watch\/(\d+)$/);
       if (m) return handleWatch(m[1], url.searchParams, request);
+
+      // DASH / HLS manifest + segment proxy (dash.js / hls.js).
+      // Optional {resolution}p segment selects which stream row to serve so
+      // relative segment URLs keep working across multiple rendition rows.
+      m = p.match(/^\/dash\/(\d+)\/(\d+)\/(\d+)\/(?:(\d+)p\/)?(.+)$/);
+      if (m) {
+        return handleDash(
+          m[1],
+          parseInt(m[2], 10) || 0,
+          parseInt(m[3], 10) || 0,
+          parseInt(m[4], 10) || 0,
+          decodeURIComponent(m[5]),
+          url.searchParams,
+          request
+        );
+      }
 
       return json({ error: "Not found" }, 404);
     } catch (err) {
@@ -312,7 +360,8 @@ async function handleHomeSectionByName(name) {
 /* channelId: 1 = movies, 2 = series, 1006 = animation. */
 const MB_CHANNELS = { movie: 1, "tv-series": 2, "animated-series": 1006 };
 
-function mbListHeaders() {
+async function mbListHeaders(force = false) {
+  const token = await getGuestToken(undefined, force);
   return {
     "User-Agent": UA,
     accept: "application/json",
@@ -320,7 +369,7 @@ function mbListHeaders() {
     "X-Request-Lang": "en",
     "X-Client-Info": '{"timezone":"UTC"}',
     "x-no-high-risk-restrict": "0",
-    Authorization: `Bearer ${mbToken()}`,
+    Authorization: `Bearer ${token}`,
   };
 }
 
@@ -345,7 +394,7 @@ async function fetchCategoryData(category, page = 1) {
   // /subject/filter is dead; /filter is the endpoint the MovieBox web app uses.
   const resp = await fetch(
     `${H5_API}/wefeed-h5api-bff/filter?channelId=${channelId}&page=${page}`,
-    { headers: mbListHeaders() }
+    { headers: await mbListHeaders() }
   );
   if (!resp.ok) throw new Error(`Category API returned ${resp.status}`);
 
@@ -432,7 +481,7 @@ async function fetchRankingData() {
           try {
             const r = await fetch(
               `${H5_API}/wefeed-h5api-bff/ranking-list/content?id=${encodeURIComponent(menu.id)}&page=1&perPage=20`,
-              { headers: mbListHeaders() }
+              { headers: await mbListHeaders() }
             );
             if (!r.ok) return null;
             const j = await r.json();
@@ -527,7 +576,7 @@ async function handleFilter(params) {
   }
 
   const resp = await fetch(`${H5_API}/wefeed-h5api-bff/filter?${qs.toString()}`, {
-    headers: mbListHeaders(),
+    headers: await mbListHeaders(),
   });
   if (!resp.ok) return json({ error: `Filter API returned ${resp.status}` }, 502);
 
@@ -548,22 +597,9 @@ async function handleFilter(params) {
 async function handleSearchSuggest(params) {
   const q = params.get("q");
   if (!q) return json({ error: "q parameter required" }, 400);
-
-  const resp = await fetch(
-    `${H5_API}/wefeed-h5api-bff/subject/search-suggest`,
-    {
-      method: "POST",
-      headers: { "User-Agent": UA, "Content-Type": "application/json" },
-      body: JSON.stringify({ keyword: q, perPage: 10 }),
-    }
-  );
-  if (!resp.ok) return json({ error: "Search API failed" }, 502);
-  const body = await resp.json();
-  const items = body?.data?.items || [];
-  return json({
-    query: q,
-    suggestions: items.map((i) => i.word).filter(Boolean),
-  });
+  const raw = await mbSearchMobile(q, 1, 12, 0).catch(() => []);
+  const suggestions = [...new Set(raw.map((i) => i.title).filter(Boolean))].slice(0, 10);
+  return json({ query: q, suggestions });
 }
 
 async function handleSearch(params) {
@@ -571,45 +607,28 @@ async function handleSearch(params) {
   if (!q) return json({ error: "q parameter required" }, 400);
 
   const page = Math.max(1, parseInt(params.get("page") || "1", 10));
-  const perPage = Math.min(50, Math.max(1, parseInt(params.get("perPage") || "24", 10)));
+  const perPage = Math.min(20, Math.max(1, parseInt(params.get("perPage") || "20", 10)));
 
-  // subject/search needs a bearer token + subjectType, otherwise it answers
-  // "invalid token" / 400.
-  const token = (params.get("token") || "").trim() || mbToken();
-
-  const resp = await fetch(`${H5_API}/wefeed-h5api-bff/subject/search`, {
-    method: "POST",
-    headers: {
-      "User-Agent": UA,
-      "Content-Type": "application/json",
-      Referer: `${BASE_URL}/`,
-      Authorization: `Bearer ${token}`,
-      "X-Request-Lang": "en",
-      "X-Client-Info": '{"timezone":"UTC"}',
-      "x-no-high-risk-restrict": "0",
-    },
-    body: JSON.stringify({ keyword: q, page, perPage, subjectType: 0 }),
-  });
-
-  if (!resp.ok) {
-    const detail = (await resp.text()).slice(0, 160);
-    return json({ error: "Search API failed", status: resp.status, detail }, 502);
+  const raw = await mbSearchMobile(q, page, perPage, 0).catch(() => []);
+  const seenIds = new Set();
+  const movies = [];
+  for (const s of raw) {
+    if (!s || !s.subjectId || !s.title) continue;
+    const sid = String(s.subjectId);
+    if (seenIds.has(sid)) continue;
+    seenIds.add(sid);
+    movies.push({
+      name: s.title || "",
+      poster_url: s.cover?.url || null,
+      url: `${BASE_URL}/detail/${sid}`,
+      slug: sid,
+      subject_id: sid,
+      badge: s.corner || null,
+      blurhash: s.cover?.blurHash || null,
+      year: String(s.releaseDate || "").slice(0, 4) || null,
+      rating: s.imdbRatingValue || null,
+    });
   }
-
-  const body = await resp.json();
-  const items = body?.data?.items || [];
-
-  const movies = items.map((s) => ({
-    name: s.title || "",
-    poster_url: s.cover?.url || null,
-    url: s.detailPath ? `${BASE_URL}/detail/${s.detailPath}` : null,
-    slug: s.detailPath || null,
-    subject_id: s.subjectId ? String(s.subjectId) : null,
-    badge: s.corner || null,
-    blurhash: s.cover?.blurHash || null,
-    year: String(s.releaseDate || "").slice(0, 4) || null,
-    rating: s.imdbRatingValue || null,
-  }));
 
   return json({ query: q, page, count: movies.length, movies });
 }
@@ -723,22 +742,20 @@ async function handleDetail(slug) {
 // ══════════════════════════════════════════════════════════════════
 
 async function handleEpisodes(slug) {
-  const resp = await fetch(
-    `${H5_API}/wefeed-h5api-bff/detail?detailPath=${slug}`,
-    { headers: { "User-Agent": UA } }
-  );
-  if (!resp.ok) return json({ error: "Movie/Series not found" }, 404);
-  const body = await resp.json();
-  const data = body?.data || {};
-  const resource = data.resource || {};
-  const seasonsData = resource.seasons || [];
-
-  // MovieBox API detail returns nested list structures, let's find subjectId in resource or data
-  const subjectId = data.subject?.subjectId || data.subjectId || resource.id || null;
+  if (!/^\d+$/.test(slug)) {
+    return json({ error: "Movie/Series not found; use a numeric subject id" }, 404);
+  }
+  const data = await mbDetail(slug).catch(() => null);
+  if (!data) return json({ error: "Movie/Series not found" }, 404);
+  const subjectId = String(data.subjectId || slug);
+  const info = await mbSeasonInfo(subjectId).catch(() => null);
+  const seasonsData = info?.seasons || [];
 
   if (!seasonsData.length) {
     return json({
       slug,
+      subject_id: subjectId,
+      title: data.title || null,
       message: "No seasons/episodes found. This might be a movie.",
       seasons: []
     });
@@ -752,12 +769,8 @@ async function handleEpisodes(slug) {
         name: `Episode ${i}`,
         ep: i,
         se: s.se,
-        watch_url: subjectId 
-          ? `/watch/${subjectId}?detail_path=${slug}&se=${s.se}&ep=${i}` 
-          : null,
-        stream_api_url: subjectId 
-          ? `/api/stream/${subjectId}?detail_path=${slug}&se=${s.se}&ep=${i}` 
-          : null
+        watch_url: `/watch/${subjectId}?detail_path=${subjectId}&se=${s.se}&ep=${i}`,
+        stream_api_url: `/api/stream/${subjectId}?detail_path=${subjectId}&se=${s.se}&ep=${i}`
       });
     }
     return {
@@ -770,6 +783,7 @@ async function handleEpisodes(slug) {
   return json({
     slug,
     subject_id: subjectId,
+    title: data.title || null,
     total_seasons: seasons.length,
     seasons
   });
@@ -793,90 +807,322 @@ async function discoverDomain() {
   return DEFAULT_DOMAIN;
 }
 
-async function fetchStreams(domain, subjectId, detailPath, se, ep) {
-  const playUrl = `${domain}/wefeed-h5api-bff/subject/play?subjectId=${subjectId}&se=${se}&ep=${ep}&detailPath=${detailPath}`;
-  const resp = await fetch(playUrl, {
-    headers: {
-      accept: "application/json",
-      referer: `${domain}/spa/videoPlayPage/movies/${detailPath}`,
-      "x-client-info": '{"timezone":"Asia/Dhaka"}',
-      cookie: "uuid=d8c3539e-2e46-4000-af20-7046a856e30a",
-      "User-Agent": UA,
-    },
-  });
-  if (!resp.ok) throw new Error(`Play API returned ${resp.status}`);
-  const body = await resp.json();
-  return body?.data?.streams || [];
+const streamCache = new Map();
+const STREAM_CACHE_TTL = 4 * 60 * 1000;
+const streamPending = new Map();
+
+async function fetchStreams(subjectId, se, ep) {
+  const season = parseInt(se, 10) || 0;
+  const episode = parseInt(ep, 10) || 0;
+  const cacheKey = `${subjectId}|${season}|${episode}`;
+  const cached = streamCache.get(cacheKey);
+  if (cached && Date.now() - cached.at < STREAM_CACHE_TTL) return cached.value;
+  if (streamPending.has(cacheKey)) return streamPending.get(cacheKey);
+
+  const job = (async () => {
+    const value = await fetchStreamsUncached(subjectId, season, episode);
+    if (value && value.sources && value.sources.length) {
+      streamCache.set(cacheKey, { at: Date.now(), value });
+      if (streamCache.size > 100) {
+        const oldest = [...streamCache.entries()].sort((a, b) => a[1].at - b[1].at)[0];
+        if (oldest) streamCache.delete(oldest[0]);
+      }
+    }
+    return value;
+  })();
+  streamPending.set(cacheKey, job);
+  try {
+    return await job;
+  } finally {
+    streamPending.delete(cacheKey);
+  }
+}
+
+async function fetchResourceTiers(subjectId, season, episode) {
+  const [r1080, r480, r360] = await Promise.all([
+    mbResourcesV2(subjectId, season, episode, 1080).catch(() => ({})),
+    mbResourcesV2(subjectId, season, episode, 480).catch(() => ({})),
+    mbResourcesV2(subjectId, season, episode, 360).catch(() => ({})),
+  ]);
+  // The resource endpoint answers one tier at a time: 1080 returns the 1080
+  // row (often an empty link), 480 returns the 480 row. Merge them so every
+  // tier the catalogue exposes is offered to the player.
+  const merged = { ...(r1080 || {}) };
+  const list = [...(r1080?.list || []), ...(r480?.list || []), ...(r360?.list || [])];
+  const byKey = new Map();
+  for (const row of list) {
+    if (!row) continue;
+    const key = `${row.ep || 0}|${row.resolution || 0}|${row.codecName || ""}|${row.resourceId || ""}`;
+    const prev = byKey.get(key);
+    if (!prev || (!prev.resourceLink && row.resourceLink)) byKey.set(key, row);
+  }
+  merged.list = [...byKey.values()];
+  return merged;
+}
+
+// MovieBox exposes each language version (original, dubs) as its own subject
+// id. Normalize that catalogue list into selectable audio tracks; skip
+// subtitle-only variants ("Arabic sub", ...).
+function normalizeAudioTracks(dubs, currentSubjectId) {
+  const out = [];
+  const seen = new Set();
+  for (const d of Array.isArray(dubs) ? dubs : []) {
+    if (!d || !d.subjectId) continue;
+    const name = String(d.lanName || d.lanCode || "Audio").trim();
+    if (!d.original && /\bsub(?:s|titles?|bed)?\b/i.test(name) && !/\bdub\b/i.test(name)) continue;
+    const id = String(d.subjectId);
+    if (seen.has(id)) continue;
+    seen.add(id);
+    out.push({
+      subject_id: id,
+      language: name,
+      code: d.lanCode || null,
+      original: !!d.original,
+    });
+  }
+  const current = String(currentSubjectId || "");
+  if (current && !out.some((t) => t.subject_id === current)) {
+    out.unshift({ subject_id: current, language: "Original Audio", code: null, original: true });
+  }
+  return out;
+}
+
+async function fetchStreamsUncached(subjectId, season, episode) {
+  const startedAt = Date.now();
+  let [playInfo, res480, detail] = await Promise.all([
+    mbPlayInfoV2(subjectId, season, episode).catch(() => ({})),
+    fetchResourceTiers(subjectId, season, episode),
+    mbDetail(subjectId).catch(() => null),
+  ]);
+  // Proxy pools churn; if both lookups came back empty, give the pool one
+  // fresh shot before declaring the title unplayable.
+  if (!(res480?.list || []).some((r) => r?.resourceLink) && !(playInfo?.streams || []).length) {
+    [playInfo, res480] = await Promise.all([
+      mbPlayInfoV2(subjectId, season, episode).catch(() => ({})),
+      fetchResourceTiers(subjectId, season, episode),
+    ]);
+  }
+
+  const collectMp4 = (data) => {
+    const out = [];
+    for (const r of data?.list || []) {
+      const url = String(r?.resourceLink || "").trim();
+      if (!url) continue;
+      const rEp = Number(r.ep) || 0;
+      if (episode > 0 && rEp > 0 && rEp !== episode) continue;
+      const resNum = parseInt(r.resolution, 10) || 0;
+      out.push({
+        resolution: resNum ? `${resNum}p` : "Unknown",
+        format: r.codecName ? `MP4 (${String(r.codecName).toUpperCase()})` : "MP4",
+        codec: r.codecName || null,
+        url,
+        size_bytes: r.size || null,
+        id: r.resourceId || null,
+        kind: "mp4",
+      });
+    }
+    return out;
+  };
+
+  let raw = collectMp4(res480);
+  let playStreams = playInfo?.streams || [];
+
+  // Some MovieBox catalogue entries (e.g. one language version) are metadata
+  // only and hold zero media rows. Fall back to an alternate version of the
+  // same title that actually has streams (dub/duplicate upload).
+  if (!raw.length && !playStreams.length) {
+    let rawTitle = String(res480?.subjectTitle || playInfo?.title || "").trim();
+    if (!rawTitle) {
+      const det = await mbDetail(subjectId).catch(() => null);
+      rawTitle = String(det?.title || "").trim();
+    }
+    if (rawTitle) {
+      const normTitle = (t) =>
+        String(t || "")
+          .toLowerCase()
+          .replace(/\[[^\]]*\]|\([^)]*\)/g, " ")
+          .replace(/[^a-z0-9]+/g, " ")
+          .trim();
+      const baseTitle = normTitle(rawTitle);
+      const wantType = Number(res480?.subjectType || 0);
+      const items = await mbSearchMobile(rawTitle, 1, 20, 0).catch(() => []);
+      const alts = (items || [])
+        .filter((it) => {
+          const id = String(it?.subjectId || "");
+          if (!id || id === String(subjectId)) return false;
+          if (wantType && it.subjectType && Number(it.subjectType) !== wantType) return false;
+          return normTitle(it.title) === baseTitle;
+        })
+        .slice(0, 4);
+      for (const alt of alts) {
+        const altId = String(alt.subjectId);
+        const [altPi, altRes] = await Promise.all([
+          mbPlayInfoV2(altId, season, episode).catch(() => ({})),
+          fetchResourceTiers(altId, season, episode),
+        ]);
+        const altRaw = collectMp4(altRes);
+        const altStreams = altPi?.streams || [];
+        if (altRaw.length || altStreams.length) {
+          raw = altRaw;
+          playStreams = altStreams;
+          const altDetail = await mbDetail(altId).catch(() => null);
+          if (altDetail && (altDetail.dubs || []).length) detail = altDetail;
+          break;
+        }
+      }
+    }
+  }
+
+  if (!raw.length && Date.now() - startedAt < 20000) {
+    const res360 = await mbResourcesV2(subjectId, season, episode, 360).catch(() => ({}));
+    raw = collectMp4(res360);
+  }
+
+  const seen = new Set();
+  const sources = [];
+  const addSource = (s) => {
+    if (!s || !s.url || seen.has(s.url)) return;
+    seen.add(s.url);
+    sources.push(s);
+  };
+  for (const s of raw) addSource(s);
+
+  // Offer every play-info row alongside the direct MP4 rows:
+  //   HLS  -> H.264 ladders (incl. 1080p) played through hls.js via /dash/
+  //   DASH -> HEVC manifests played through dash.js + the HEVC transcoder
+  //   MP4  -> progressive fallback
+  for (const st of playStreams) {
+    if (!st || !st.url) continue;
+    const fmt = String(st.format || "DASH").toUpperCase();
+    const resList = String(st.resolutions || "")
+      .split(",")
+      .map((n) => parseInt(n, 10))
+      .filter(Boolean);
+    if (fmt === "DASH") {
+      const resNum = resList.length ? Math.max(...resList) : 0;
+      addSource({
+        resolution: resNum ? `${resNum}p` : "Auto",
+        format: "DASH",
+        codec: st.codecName || null,
+        url: st.url,
+        sign_cookie: st.signCookie || "",
+        size_bytes: st.size || null,
+        id: st.id || null,
+        kind: "dash",
+      });
+    } else if (fmt === "HLS") {
+      if (!resList.length) {
+        addSource({
+          resolution: "Auto",
+          format: "HLS",
+          codec: st.codecName || null,
+          url: st.url,
+          sign_cookie: st.signCookie || "",
+          size_bytes: st.size || null,
+          id: st.id || null,
+          kind: "hls",
+        });
+      } else {
+        for (const resNum of resList) {
+          addSource({
+            resolution: `${resNum}p`,
+            format: "HLS",
+            codec: st.codecName || null,
+            url: st.url,
+            sign_cookie: st.signCookie || "",
+            size_bytes: st.size || null,
+            id: st.id || null,
+            kind: "hls",
+          });
+        }
+      }
+    } else {
+      const resNum = resList.length ? Math.max(...resList) : 0;
+      addSource({
+        resolution: resNum ? `${resNum}p` : "Auto",
+        format: fmt,
+        codec: st.codecName || null,
+        url: st.url,
+        sign_cookie: st.signCookie || "",
+        size_bytes: st.size || null,
+        id: st.id || null,
+        kind: fmt.toLowerCase(),
+      });
+    }
+  }
+
+  const codecRank = (c) => (/h264|avc/i.test(String(c || "")) ? 0 : /hevc|hvc|h265/i.test(String(c || "")) ? 1 : 0);
+  sources.sort(
+    (a, b) =>
+      (parseInt(b.resolution, 10) || 0) - (parseInt(a.resolution, 10) || 0) ||
+      codecRank(a.codec) - codecRank(b.codec)
+  );
+  return {
+    sources,
+    streamId: playStreams[0]?.id || null,
+    playInfo,
+    audioTracks: normalizeAudioTracks(detail?.dubs, subjectId),
+  };
 }
 
 async function handleStreamApi(subjectId, params) {
-  const detailPath = params.get("detail_path");
-  if (!detailPath) return json({ error: "detail_path is required" }, 400);
   const se = params.get("se") || "0";
   const ep = params.get("ep") || "0";
 
-  const domain = await discoverDomain();
-  const streams = await fetchStreams(domain, subjectId, detailPath, se, ep);
+  let result;
+  try {
+    result = await fetchStreams(subjectId, se, ep);
+  } catch (err) {
+    return json({ error: `Stream lookup failed: ${err.message || err}` }, 502);
+  }
+  const { sources, streamId, playInfo, audioTracks } = result;
 
-  if (!streams.length) return json({ error: "No streams found" }, 404);
+  if (!sources.length) return json({ error: "No streams found" }, 404);
 
-  const formatted = streams
-    .map((s) => ({
-      resolution: s.resolutions ? `${s.resolutions}p` : "Unknown",
-      format: s.format || null,
-      url: s.url,
-      size_bytes: s.size || null,
-      id: s.id || null,
-    }))
-    .sort((a, b) => {
-      const ra = parseInt(a.resolution) || 0;
-      const rb = parseInt(b.resolution) || 0;
-      return rb - ra;
-    });
-
-  // Fetch subtitles — every language the CDN returns, not just English
-  let subtitles = [];
-  const streamId = streams[0]?.id;
-  if (streamId) {
-    try {
-      const capUrl = `${H5_API}/wefeed-h5api-bff/subject/caption?subjectId=${subjectId}&id=${streamId}&detailPath=${detailPath}`;
-      const capResp = await fetch(capUrl, {
-        headers: { 
-          "User-Agent": UA, 
-          accept: "application/json",
-          "x-client-info": '{"timezone":"Asia/Dhaka"}',
-          cookie: "uuid=d8c3539e-2e46-4000-af20-7046a856e30a"
-        },
-      });
-      if (capResp.ok) {
-        const capBody = await capResp.json();
-        // The API ships these under `captions`; older builds used `subtitles`.
-        const subs = capBody?.data?.captions || capBody?.data?.subtitles || [];
-        subtitles = subs
-          .filter((s) => s && s.url)
-          .map((s) => ({
-            language: s.lanName || s.lan || "Unknown",
-            code: s.lan || null,
-            url: s.url,
-            size: s.size ? parseInt(s.size, 10) : null,
-            delay: s.delay || 0,
-          }));
-      } else {
-        console.error("Caption API error:", await capResp.text());
-      }
-    } catch (err) {
-      console.error("Subtitle fetch failed:", err);
+  // Every tier the catalogue advertises (including 1080p) for the quality menu,
+  // plus the tiers that actually have a playable link.
+  const advertised = new Set();
+  for (const s of sources) {
+    const n = parseInt(s.resolution, 10);
+    if (n > 0) advertised.add(n);
+  }
+  for (const st of playInfo?.streams || []) {
+    for (const part of String(st?.resolutions || "").split(",")) {
+      const n = parseInt(part, 10);
+      if (n > 0) advertised.add(n);
     }
+  }
+
+  const subtitles = [];
+  try {
+    const caps = await Promise.race([
+      mbCaptions(subjectId, streamId),
+      new Promise((resolve) => setTimeout(() => resolve([]), 5000)),
+    ]);
+    for (const s of caps) {
+      if (!s || !s.url) continue;
+      subtitles.push({
+        language: s.lanName || s.lan || "Unknown",
+        code: s.lan || null,
+        url: s.url,
+        size: s.size ? parseInt(s.size, 10) : null,
+        delay: s.delay || 0,
+      });
+    }
+  } catch (err) {
+    console.error("Subtitle fetch failed:", err);
   }
 
   return json({
     subject_id: subjectId,
-    detail_path: detailPath,
-    season: parseInt(se),
-    episode: parseInt(ep),
-    stream_domain: domain,
-    count: formatted.length,
-    sources: formatted,
+    detail_path: params.get("detail_path") || subjectId,
+    season: parseInt(se, 10) || 0,
+    episode: parseInt(ep, 10) || 0,
+    stream_domain: "https://mzfi.me",
+    count: sources.length,
+    available_resolutions: [...advertised].sort((a, b) => b - a),
+    sources,
+    audio_tracks: audioTracks || normalizeAudioTracks([], subjectId),
     subtitles,
   });
 }
@@ -886,42 +1132,49 @@ async function handleStreamApi(subjectId, params) {
 // ══════════════════════════════════════════════════════════════════
 
 async function handleWatch(subjectId, params, request) {
-  const detailPath = params.get("detail_path");
-  if (!detailPath) return json({ error: "detail_path is required" }, 400);
   const se = params.get("se") || "0";
   const ep = params.get("ep") || "0";
   const resolution = parseInt(params.get("resolution") || "0", 10);
 
-  const domain = await discoverDomain();
-  const streams = await fetchStreams(domain, subjectId, detailPath, se, ep);
+  let streams = [];
+  try {
+    const result = await fetchStreams(subjectId, se, ep);
+    streams = result.sources || [];
+  } catch (err) {
+    return json({ error: `Stream lookup failed: ${err.message || err}` }, 502);
+  }
   if (!streams.length) return json({ error: "No streams found" }, 404);
+  // Direct proxy only handles progressive MP4 rows, not adaptive manifests.
+  const playable = streams.filter((s) => s.kind !== "dash" && s.kind !== "hls");
+  if (!playable.length) {
+    return json({ error: "Only adaptive streams available for this title" }, 422);
+  }
 
-  // Pick resolution
+  // Pick resolution: exact match first, then the closest lower tier, then best.
+  const ranked = [...playable].sort(
+    (a, b) => (parseInt(b.resolution, 10) || 0) - (parseInt(a.resolution, 10) || 0)
+  );
   let stream;
   if (resolution > 0) {
     stream =
-      streams.find((s) => parseInt(s.resolutions) === resolution) ||
-      streams[streams.length - 1];
+      ranked.find((s) => parseInt(s.resolution, 10) === resolution) ||
+      ranked.find((s) => (parseInt(s.resolution, 10) || 0) <= resolution) ||
+      ranked[0];
   } else {
-    stream = streams.sort(
-      (a, b) => parseInt(b.resolutions) - parseInt(a.resolutions)
-    )[0];
+    stream = ranked[0];
   }
 
   const streamUrl = stream.url;
   if (!streamUrl) return json({ error: "Stream URL is empty" }, 404);
 
-  // Build CDN headers
-  const cdnHeaders = {
-    Referer: `${domain}/`,
-    Origin: domain,
-    Accept: "*/*",
-    "User-Agent": UA,
-  };
+  // The bcdn Tengine edge answers 428/429 when sent browser-style Referer/
+  // Origin/UA headers; a bare request (only Range) gets 200/206.
+  const cdnHeaders = {};
+  if (stream.sign_cookie) cdnHeaders.Cookie = stream.sign_cookie;
 
   // Forward Range header for seeking
   const rangeHeader = request.headers.get("Range");
-  if (rangeHeader) cdnHeaders["Range"] = rangeHeader;
+  if (rangeHeader) cdnHeaders.Range = rangeHeader;
 
   const vidResp = await fetch(streamUrl, {
     headers: cdnHeaders,
@@ -943,7 +1196,7 @@ async function handleWatch(subjectId, params, request) {
     "Content-Type",
     vidResp.headers.get("Content-Type") || "video/mp4"
   );
-  respHeaders.set("X-Stream-Resolution", `${stream.resolutions}p`);
+  respHeaders.set("X-Stream-Resolution", `${parseInt(stream.resolution, 10) || 0}p`);
   respHeaders.set("Cache-Control", "no-store");
 
   const cl = vidResp.headers.get("Content-Length");
@@ -959,6 +1212,218 @@ async function handleWatch(subjectId, params, request) {
 }
 
 // ══════════════════════════════════════════════════════════════════
+// GET /dash/{subject_id}/{se}/{ep}/{file}  — DASH manifest/segment proxy
+//
+// MovieBox ships newer titles as DASH-only HEVC streams (MPD + fMP4
+// segments). dash.js fetches the manifest through this route, and every
+// relative segment URL resolves back through it with the signed cookie and
+// Range header forwarded to the CDN.
+// ══════════════════════════════════════════════════════════════════
+
+const DASH_SEG_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,160}$/;
+const safeDashPath = (f) =>
+  typeof f === "string" && f.length > 0 && f.length <= 300 && f.split("/").every((seg) => DASH_SEG_RE.test(seg));
+
+const HLS_LADDER = {
+  2160: [3840, 2160, 14000000],
+  1440: [2560, 1440, 8000000],
+  1080: [1920, 1080, 5000000],
+  720: [1280, 720, 2600000],
+  480: [854, 480, 1200000],
+  360: [640, 360, 700000],
+  240: [426, 240, 400000],
+};
+
+const MEDIA_TYPES = {
+  m3u8: "application/vnd.apple.mpegurl",
+  mpd: "application/dash+xml",
+  ts: "video/mp2t",
+  m4s: "video/mp4",
+  mp4: "video/mp4",
+  m4a: "audio/mp4",
+  aac: "audio/aac",
+  vtt: "text/vtt",
+};
+
+const mediaType = (file) => {
+  const ext = String(file).toLowerCase().split(".").pop();
+  return MEDIA_TYPES[ext] || "application/octet-stream";
+};
+
+function cdnFetch(target, cdnHeaders) {
+  return fetch(target, { headers: cdnHeaders, redirect: "follow" });
+}
+
+// Rewrite a media playlist so every segment resolves back through this proxy
+// (keeps the signed CDN cookie server-side and works for nested playlists).
+const EDGE_MEDIA_BASE =
+  (typeof process !== "undefined" && process.env && process.env.BANDIT_EDGE_MEDIA) ||
+  "https://bandit-edge.vercel.app/api/dash";
+
+const edgeMediaUrl = (target, cookie) =>
+  `${EDGE_MEDIA_BASE}?u=${encodeURIComponent(target)}&c=${encodeURIComponent(cookie || "")}`;
+
+const EDGE_MEDIA_HOSTS = ["hakunaymatata.com", "aoneroom.com"];
+const edgeAllowed = (host) =>
+  EDGE_MEDIA_HOSTS.some((h) => host === h || host.endsWith(`.${h}`));
+
+// Rewrite HLS media playlists so segments/keys go straight to the fast edge
+// media proxy (keep the signed CDN cookie server-side).
+function rewriteHlsPlaylist(text, playlistUrl, signCookie) {
+  const out = [];
+  for (const line of String(text || "").split(/\r?\n/)) {
+    const t = line.trim();
+    if (!t || t.startsWith("#")) {
+      out.push(line);
+      continue;
+    }
+    try {
+      const u = new URL(t, playlistUrl);
+      if (u.protocol === "https:" && edgeAllowed(u.hostname.toLowerCase())) {
+        out.push(edgeMediaUrl(u.href, signCookie));
+      } else {
+        out.push(u.href);
+      }
+    } catch {
+      out.push(line);
+    }
+  }
+  return out.join("\n");
+}
+
+async function handleDash(subjectId, se, ep, resolution, file, params, request) {
+  if (!safeDashPath(file)) return json({ error: "invalid DASH file" }, 400);
+
+  let result;
+  try {
+    result = await fetchStreams(String(subjectId), String(se), String(ep));
+  } catch (err) {
+    return json({ error: `Stream lookup failed: ${err.message || err}` }, 502);
+  }
+
+  const candidates = (result.sources || []).filter(
+    (s) => s && (s.kind === "dash" || s.kind === "hls") && s.url
+  );
+  const lower = file.toLowerCase();
+  const baseName = lower.split("/").pop();
+  const isM3u8 = baseName.endsWith(".m3u8");
+  const isMpd = baseName.endsWith(".mpd");
+
+  // Virtual HLS master playlist: one variant per H.264 rendition row so
+  // hls.js gets real ABR and the quality menu can switch between 1080/720/...
+  if (lower === "master.m3u8") {
+    const hlsRows = candidates.filter(
+      (s) => s.kind === "hls" && (!s.codec || /h264|avc/i.test(String(s.codec)))
+    );
+    const byRes = new Map();
+    for (const s of hlsRows) {
+      const r = parseInt(s.resolution, 10) || 0;
+      if (!r || byRes.has(r)) continue;
+      byRes.set(r, s);
+    }
+    if (!byRes.size) return json({ error: "No HLS stream for this title" }, 404);
+    const lines = ["#EXTM3U", "#EXT-X-VERSION:3"];
+    for (const r of [...byRes.keys()].sort((a, b) => a - b)) {
+      const [w, h, bw] = HLS_LADDER[r] || [
+        Math.round((r * 16) / 9),
+        r,
+        Math.max(400000, r * 5000),
+      ];
+      lines.push(
+        `#EXT-X-STREAM-INF:BANDWIDTH=${bw},RESOLUTION=${w}x${h},CODECS="avc1.640028,mp4a.40.2"`
+      );
+      lines.push(`${r}p/local.m3u8`);
+    }
+    return new Response(lines.join("\n") + "\n", {
+      status: 200,
+      headers: {
+        ...CORS,
+        "Content-Type": "application/vnd.apple.mpegurl",
+        "Cache-Control": "no-store",
+      },
+    });
+  }
+
+  if (!candidates.length) return json({ error: "No adaptive stream for this title" }, 404);
+
+  const wantKind = isM3u8 ? "hls" : "dash";
+  const h264Ok = (s) => !s.codec || /h264|avc/i.test(String(s.codec));
+  let pool = candidates.filter((s) => s.kind === wantKind && (wantKind !== "hls" || h264Ok(s)));
+  if (!pool.length) pool = candidates.filter((s) => s.kind === wantKind);
+  if (!pool.length) pool = candidates;
+
+  const wantRes = parseInt(resolution || params.get("resolution") || "0", 10) || 0;
+  const ranked = [...pool].sort(
+    (a, b) => (parseInt(b.resolution, 10) || 0) - (parseInt(a.resolution, 10) || 0)
+  );
+  const stream =
+    (wantRes > 0 && ranked.find((s) => (parseInt(s.resolution, 10) || 0) === wantRes)) ||
+    ranked[0];
+
+  const base = stream.url.replace(/[^/]*$/, "");
+  // Manifest/playlist requests go through this function; media segments are
+  // resolved against the row's directory and handed to the edge media proxy
+  // via redirect so multi-MB segments don't crawl through Node.
+  const target = isMpd || isM3u8 ? stream.url : `${base}${file}`;
+
+  if (!isMpd && !isM3u8) {
+    const headers = new Headers(CORS);
+    headers.set("Location", edgeMediaUrl(target, stream.sign_cookie));
+    headers.set("Cache-Control", "no-store");
+    return new Response(null, { status: 302, headers });
+  }
+
+  const cdnHeaders = {};
+  if (stream.sign_cookie) cdnHeaders.Cookie = stream.sign_cookie;
+  const rangeHeader = request.headers.get("Range");
+  if (rangeHeader && !isMpd && !isM3u8) cdnHeaders.Range = rangeHeader;
+
+  let upstream;
+  try {
+    upstream = await cdnFetch(target, cdnHeaders);
+  } catch (err) {
+    return json(
+      { error: "DASH fetch failed", detail: String(err && err.message ? err.message : err) },
+      502
+    );
+  }
+
+  if (upstream.status !== 200 && upstream.status !== 206) {
+    let detail = "";
+    try {
+      detail = (await upstream.text()).slice(0, 160);
+    } catch {}
+    return json({ error: `DASH CDN returned ${upstream.status}`, detail }, 502);
+  }
+
+  const headers = new Headers(CORS);
+  headers.set("Content-Type", mediaType(file));
+  headers.set("Accept-Ranges", "bytes");
+  headers.set("Cache-Control", "no-store");
+  headers.set("Access-Control-Expose-Headers", "Content-Length, Content-Range, Accept-Ranges");
+
+  if (isM3u8) {
+    const text = await upstream.text();
+    const body = rewriteHlsPlaylist(text, stream.url, stream.sign_cookie);
+    headers.delete("Accept-Ranges");
+    return new Response(request.method === "HEAD" ? null : body, {
+      status: 200,
+      headers,
+    });
+  }
+
+  const cl = upstream.headers.get("Content-Length");
+  if (cl) headers.set("Content-Length", cl);
+  const cr = upstream.headers.get("Content-Range");
+  if (cr) headers.set("Content-Range", cr);
+
+  if (request.method === "HEAD") {
+    return new Response(null, { status: upstream.status, headers });
+  }
+  return new Response(upstream.body, { status: upstream.status, headers });
+}
+
+// ══════════════════════════════════════════════════════════════════
 // GET /api/subtitle?u=...  — CDN SRT -> WebVTT proxy
 //
 // Subtitles live on the same locked-down CDN as the video, so the browser
@@ -968,15 +1433,6 @@ async function handleWatch(subjectId, params, request) {
 
 const SUBTITLE_HOSTS = ["hakunaymatata.com", "aoneroom.com"];
 const IMAGE_HOSTS = ["aoneroom.com", "moviebox.ph", "tmdb.org", "themoviedb.org"];
-
-// MovieBox search requires a bearer token (guest token works).
-const MB_GUEST_TOKEN =
-  "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJ1aWQiOjIwMzU3MjQ1NTkwMDU0MDkyODgsImF0cCI6MywiZXh0IjoiMTc5NzQxNzM4NyIsImV4cCI6MTgwNTE5MzM4NywiaWF0IjoxNzk3NDE3MDg3fQ.pPYI3El_8HnyL_0NGveezumU6ySFveEEVKcfUEYIwo0";
-
-function mbToken() {
-  const e = globalThis.process?.env || {};
-  return (e.MB_TOKEN || "").trim() || MB_GUEST_TOKEN;
-}
 
 async function handleSubtitle(params) {
   const raw = params.get("u");
