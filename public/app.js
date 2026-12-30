@@ -47,6 +47,27 @@ async function apiFetch(url, opts = {}, tries = 4) {
   return last;
 }
 
+/* Playback JSON fetch that tries every mirror host and validates the payload
+   itself (e.g. available:true / non-empty sources). */
+async function apiFetchEach(pathQuery, init = {}, check = null) {
+  let last = { ok: false, data: {}, status: 0 };
+  for (let round = 0; round < 2; round++) {
+    for (const base of API_BASES) {
+      try {
+        const r = await fetch(base + pathQuery, init);
+        const data = await r.json().catch(() => ({}));
+        last = { ok: r.ok, data, status: r.status, base };
+        if (r.ok && data && (!check || check(data))) return last;
+        if (r.status >= 400 && r.status < 500 && r.status !== 429 && !check) return last;
+      } catch (e) {
+        last = { ok: false, data: {}, status: 0, base, err: e };
+      }
+    }
+    if (round === 0) await new Promise((res) => setTimeout(res, 350));
+  }
+  return last;
+}
+
 /* ========== TMDB client (proxied through the Bandit backend) ========== */
 const cache = new Map();
 function tmdb(path, params = {}) {
@@ -1005,10 +1026,14 @@ async function play(type, id, s, e) {
       year: x.year ? String(x.year) : "",
     });
     pparams.set("_", String(Date.now()));
-    const pr = await apiFetch(`${API_BASE}/tmdb/play?${pparams.toString()}`, { cache: "no-store" });
-    const resolved = await pr.json().catch(() => ({}));
+    const played = await apiFetchEach(
+      `/tmdb/play?${pparams.toString()}`,
+      { cache: "no-store" },
+      (j) => !!(j && j.available)
+    );
+    const resolved = played.data || {};
     if (no !== playNo) return;
-    if (!pr.ok || !resolved.available) {
+    if (!played.ok || !resolved.available) {
       failPlay(x, s, e, label, resolved);
       return;
     }
@@ -1021,11 +1046,12 @@ async function play(type, id, s, e) {
         ep: String(ep),
         _: String(Date.now()),
       });
-      const sr = await apiFetch(`${API_BASE}/api/stream/${encodeURIComponent(sid || originalId)}?${q.toString()}`, {
-        cache: "no-store",
-      });
-      const data = await sr.json().catch(() => ({}));
-      return { ok: sr.ok, data };
+      const got = await apiFetchEach(
+        `/api/stream/${encodeURIComponent(sid || originalId)}?${q.toString()}`,
+        { cache: "no-store" },
+        (j) => !!(j && Array.isArray(j.sources) && j.sources.length)
+      );
+      return { ok: got.ok, data: got.data || {} };
     };
     let streamId = originalId;
     let data;
@@ -1971,13 +1997,13 @@ async function tryH264Fallback(P) {
         ep: String(ep),
         _: String(Date.now()),
       });
-      const sr = await apiFetch(
-        `${API_BASE}/api/stream/${encodeURIComponent(cand.id)}?${q.toString()}`,
+      const got = await apiFetchEach(
+        `/api/stream/${encodeURIComponent(cand.id)}?${q.toString()}`,
         { cache: "no-store" },
-        2
+        (j) => !!(j && Array.isArray(j.sources) && j.sources.length)
       );
-      const data = await sr.json().catch(() => ({}));
-      if (!sr.ok || data.preview) continue;
+      const data = got.data || {};
+      if (!got.ok || data.preview) continue;
       const sources = (data.sources || []).filter(
         (src) => src && src.url && (src.kind === "mp4" || src.kind === "hls") && isH264(src.codec)
       );
@@ -2463,13 +2489,15 @@ async function switchAudio(track) {
       ep: String(ep),
       _: String(Date.now()),
     });
-    const sr = await apiFetch(`${API_BASE}/api/stream/${encodeURIComponent(newId)}?${q.toString()}`, {
-      cache: "no-store",
-    });
-    const data = await sr.json().catch(() => ({}));
+    const got = await apiFetchEach(
+      `/api/stream/${encodeURIComponent(newId)}?${q.toString()}`,
+      { cache: "no-store" },
+      (j) => !!(j && Array.isArray(j.sources) && j.sources.length)
+    );
+    const data = got.data || {};
     if (!P || P !== P0) return;
     const sources = (data.sources || []).filter((src) => src && src.url);
-    if (!sr.ok || !sources.length) {
+    if (!got.ok || !sources.length) {
       P0.audioSwitching = null;
       pvToast("That audio version isn't available for this episode.");
       buildTracks();
