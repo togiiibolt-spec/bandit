@@ -1389,23 +1389,83 @@ function rewriteHlsPlaylist(text, playlistUrl, signCookie) {
   return out.join("\n");
 }
 
+// Rewrite a DASH MPD so every segment/init request goes straight to the edge
+// media proxy (with the signed cookie baked in). Browser then never has to
+// call the slow Node lookup route per segment.
+function rewriteDashManifest(text, manifestUrl, signCookie) {
+  let baseDir = "";
+  try {
+    baseDir = new URL(".", manifestUrl).href;
+  } catch {
+    return text;
+  }
+  return String(text || "").replace(
+    /\b(initialization|media)="([^"]+)"/g,
+    (match, attr, val) => {
+      if (/^(https?:|data:)/i.test(val)) return match;
+      let target;
+      try {
+        target = new URL(val, baseDir).href;
+      } catch {
+        return match;
+      }
+      try {
+        const host = new URL(target).hostname.toLowerCase();
+        if (!edgeAllowed(host)) return match;
+      } catch {
+        return match;
+      }
+      const enc = encodeURIComponent(target)
+        .replace(/%24/g, "$")
+        .replace(/%2505d/g, "%05d");
+      const url = `${EDGE_MEDIA_BASE}?u=${enc}&c=${encodeURIComponent(signCookie || "")}`;
+      return `${attr}="${url.replace(/&/g, "&amp;")}"`;
+    }
+  );
+}
+
 async function handleDash(subjectId, se, ep, resolution, file, params, request) {
   if (!safeDashPath(file)) return json({ error: "invalid DASH file" }, 400);
 
-  let result;
-  try {
-    result = await fetchStreams(String(subjectId), String(se), String(ep));
-  } catch (err) {
-    return json({ error: `Stream lookup failed: ${err.message || err}` }, 502);
+  const lower = file.toLowerCase();
+  const baseName = lower.split("/").pop();
+  const isM3u8 = baseName.endsWith(".m3u8");
+  const isMpd = baseName.endsWith(".mpd");
+
+  // Fast path: the player passes the resolved source URL + signed cookie from
+  // /api/stream so the manifest does not depend on a fresh upstream lookup.
+  let result = null;
+  const suppliedSrc = params.get("src") || "";
+  const suppliedCookie = params.get("c") || "";
+  if (/^https:\/\//i.test(suppliedSrc)) {
+    try {
+      const u = new URL(suppliedSrc);
+      if (edgeAllowed(u.hostname.toLowerCase())) {
+        const resNum = parseInt(resolution, 10) || 0;
+        result = {
+          sources: [
+            {
+              kind: isM3u8 ? "hls" : "dash",
+              url: u.href,
+              sign_cookie: suppliedCookie,
+              resolution: resNum ? `${resNum}p` : "Auto",
+            },
+          ],
+        };
+      }
+    } catch {}
+  }
+  if (!result) {
+    try {
+      result = await fetchStreams(String(subjectId), String(se), String(ep));
+    } catch (err) {
+      return json({ error: `Stream lookup failed: ${err.message || err}` }, 502);
+    }
   }
 
   const candidates = (result.sources || []).filter(
     (s) => s && (s.kind === "dash" || s.kind === "hls") && s.url
   );
-  const lower = file.toLowerCase();
-  const baseName = lower.split("/").pop();
-  const isM3u8 = baseName.endsWith(".m3u8");
-  const isMpd = baseName.endsWith(".mpd");
 
   // Virtual HLS master playlist: one variant per H.264 rendition row so
   // hls.js gets real ABR and the quality menu can switch between 1080/720/...
@@ -1504,6 +1564,19 @@ async function handleDash(subjectId, se, ep, resolution, file, params, request) 
     const text = await upstream.text();
     const body = rewriteHlsPlaylist(text, stream.url, stream.sign_cookie);
     headers.delete("Accept-Ranges");
+    return new Response(request.method === "HEAD" ? null : body, {
+      status: 200,
+      headers,
+    });
+  }
+
+  if (isMpd) {
+    const text = await upstream.text();
+    const body = rewriteDashManifest(text, stream.url, stream.sign_cookie);
+    headers.delete("Accept-Ranges");
+    headers.delete("Content-Length");
+    headers.delete("Content-Range");
+    headers.set("Content-Type", "application/dash+xml");
     return new Response(request.method === "HEAD" ? null : body, {
       status: 200,
       headers,
