@@ -1887,7 +1887,13 @@ async function initDash(P, url) {
         try { P.hevcCleanup?.(); } catch (e) {}
         P.dash = null;
         P.hevcCleanup = null;
-        initDash(P, url);
+        let nextUrl = url;
+        const idx = API_BASES.findIndex((b) => url.startsWith(b + "/"));
+        if (API_BASES.length > 1 && idx >= 0) {
+          const nextBase = API_BASES[(idx + 1) % API_BASES.length];
+          nextUrl = nextBase + url.slice(API_BASES[idx].length);
+        }
+        initDash(P, nextUrl);
       }, 700);
       return;
     }
