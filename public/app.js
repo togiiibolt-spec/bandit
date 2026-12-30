@@ -19,19 +19,29 @@ const PICS = Array.from({ length: 8 }, (_, i) => `assets/pic${i}.webp`);
 const IMG = "https://image.tmdb.org/t/p/";
 const API_BASE = String(window.__BANDIT_API_BASE__ || "").replace(/\/+$/, "");
 const STREAM_BASE = String(window.__BANDIT_STREAM_BASE__ || "").replace(/\/+$/, "");
+const API_BASES = [API_BASE];
+for (const raw of Array.isArray(window.__BANDIT_API_FALLBACKS__) ? window.__BANDIT_API_FALLBACKS__ : []) {
+  const b = String(raw || "").replace(/\/+$/, "");
+  if (b && !API_BASES.includes(b)) API_BASES.push(b);
+}
 
-/* Retry transient network errors (QUIC resets, cold edge) for API GETs. */
-async function apiFetch(url, opts = {}, tries = 3) {
+/* Retry transient network errors (QUIC resets, cold edge) for API GETs and
+   rotate across mirror bases when the primary host is unreachable. */
+async function apiFetch(url, opts = {}, tries = 4) {
   let last = null;
-  for (let i = 0; i < tries; i++) {
+  const total = Math.max(tries, API_BASES.length);
+  for (let i = 0; i < total; i++) {
+    const base = API_BASES[i % API_BASES.length];
+    let target = url;
+    if (url.startsWith(API_BASE)) target = base + url.slice(API_BASE.length);
     try {
-      const r = await fetch(url, opts);
+      const r = await fetch(target, opts);
       if (r.ok || r.status < 500) return r;
       last = r;
     } catch (e) {
       last = e;
     }
-    if (i < tries - 1) await new Promise((res) => setTimeout(res, 350 * (i + 1)));
+    if (i < total - 1) await new Promise((res) => setTimeout(res, 250 * ((i % 2) + 1)));
   }
   if (last instanceof Error) throw last;
   return last;
@@ -1770,7 +1780,8 @@ async function initHls(P, url) {
 
 async function initDash(P, url) {
   const v = P.v;
-  const needsHevc = isHevc(P.source?.codec);
+  const codec = String(P.source?.codec || "");
+  const hevcLikely = isHevc(codec) || (!codec && /h265|hevc/i.test(String(P.source?.url || "")));
   if (!window.dashjs) {
     await ensureScript("vendor/dash.all.min.js", () => !!window.dashjs);
     if (!P || currentPlayer !== P || P.v !== v) return;
@@ -1779,7 +1790,7 @@ async function initDash(P, url) {
     engineFail(P, "DASH playback could not be loaded. Try another quality.");
     return;
   }
-  if (needsHevc && !window.HevcDash) {
+  if (!window.HevcDash && window.HevcDash === undefined) {
     await ensureScript("vendor/hevc/hevc-dash.js", () => !!window.HevcDash);
     if (!P || currentPlayer !== P || P.v !== v) return;
   }
@@ -1807,32 +1818,10 @@ async function initDash(P, url) {
 
   // HEVC must be wired into dash.js BEFORE the manifest loads; otherwise the
   // audio adaptation set starts while the video track is rejected (audio-only).
+  // Attach for every DASH stream when available (codec labels can be missing);
+  // only hard-fail to the H.264 fallback when the source is actually HEVC.
   let cleanup = null;
-  if (needsHevc) {
-    if (window.HevcDash && window.HevcDash.attachHevcSupport) {
-      try {
-        const base = new URL("vendor/hevc/", location.href).href;
-        cleanup = await window.HevcDash.attachHevcSupport(player, {
-          workerUrl: base + "transcode-worker.js",
-          wasmUrl: base + "hevc-decode.js",
-          wasmBinaryUrl: base + "hevc-decode.wasm",
-          poolSize: 2,
-          adaptiveCompute: true,
-          logLevel: "warn",
-        });
-      } catch (err) {
-        console.warn("HEVC support attach failed:", err);
-      }
-    }
-    if (typeof cleanup !== "function") {
-      if (!P || currentPlayer !== P || P.dash !== player) return;
-      try { player.destroy(); } catch (e) {}
-      P.dash = null;
-      engineFail(P, hevcCopy(P.source, "HEVC transcoder initialization failed"));
-      return;
-    }
-  } else if (window.HevcDash && window.HevcDash.attachHevcSupport) {
-    // Still attach so HEVC renditions listed in a mixed manifest can play.
+  if (window.HevcDash && window.HevcDash.attachHevcSupport) {
     try {
       const base = new URL("vendor/hevc/", location.href).href;
       cleanup = await window.HevcDash.attachHevcSupport(player, {
@@ -1846,6 +1835,13 @@ async function initDash(P, url) {
     } catch (err) {
       console.warn("HEVC support attach failed:", err);
     }
+  }
+  if (hevcLikely && typeof cleanup !== "function") {
+    if (!P || currentPlayer !== P || P.dash !== player) return;
+    try { player.destroy(); } catch (e) {}
+    P.dash = null;
+    engineFail(P, hevcCopy(P.source, "HEVC transcoder initialization failed"));
+    return;
   }
   if (!P || currentPlayer !== P || P.dash !== player) {
     try {
