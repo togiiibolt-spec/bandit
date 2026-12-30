@@ -932,10 +932,16 @@ function watchUrl(subjectId, detailPath, se, ep, resolution) {
   return `${API_BASE}/watch/${encodeURIComponent(subjectId)}?${qs.toString()}`;
 }
 
-function dashUrl(subjectId, se, ep, res, file) {
+function dashUrl(subjectId, se, ep, res, file, src) {
   const r = parseInt(res, 10) || 0;
   const prefix = r > 0 ? `${r}p/` : "";
-  return `${API_BASE}/dash/${encodeURIComponent(subjectId)}/${se}/${ep}/${prefix}${encodeURIComponent(file)}`;
+  let q = "";
+  if (src && src.url) {
+    const p = new URLSearchParams({ src: src.url });
+    if (src.sign_cookie) p.set("c", src.sign_cookie);
+    q = `?${p.toString()}`;
+  }
+  return `${API_BASE}/dash/${encodeURIComponent(subjectId)}/${se}/${ep}/${prefix}${encodeURIComponent(file)}${q}`;
 }
 
 const fileFromUrl = (url) => {
@@ -1604,7 +1610,14 @@ function playerOpen(x, s, e, label, start, manualSrc, ctx, opts) {
       setProvisionalDash(P);
       initDash(
         P,
-        dashUrl(ctx.resolved.subject_id, se, ep, parseInt(dash.resolution, 10) || 0, fileFromUrl(dash.url))
+        dashUrl(
+          ctx.resolved.subject_id,
+          se,
+          ep,
+          parseInt(dash.resolution, 10) || 0,
+          fileFromUrl(dash.url),
+          dash
+        )
       );
     } else if (P.mp4Sources.length) {
       const mp4 = [...P.mp4Sources].sort(
